@@ -977,12 +977,19 @@
   if seg.len() < 2 { return none }
   calc.max(..seg.map(s => measure(math.equation(math.display(s.join()), block: false)).width.pt())) * 1pt
 }
+#let DI-RUMUS-NOMOR = state("di-rumus-nomor", false)   // FIX-RUMUS-AUTO: cegah nomor ganda pada #rumus-nomor
+#let RUMUS-COUNTER = counter("rumus-auto")             // FIX-RUMUS-AUTO: penomoran otomatis Skenario 1
+#let _FONT-TEKS = state("font-teks-rumus", FONT)       // font narasi untuk nomor persamaan
+#let _nomor-rumus-int(nomor) = {
+  let m = str(nomor).match(regex("^\\(?\\s*(\\d+)"))
+  if m != none { int(m.captures.first()) } else { none }
+}
 #let rumus-baris(eq, nomor) = context {
   let isi = block(above: 0pt, below: 0pt, inset: (left: 12.5pt), {
     RUMUS-PECAH.update(true)
     par(justify: false, first-line-indent: 0pt, hanging-indent: 25pt, leading: 5pt, {
       math.equation(math.display(anak-rata(eq.body).join()), block: false)
-      if nomor != none { h(1fr); text(11pt, nomor) }
+      if nomor != none { h(1fr); text(font: _FONT-TEKS.get(), size: 11pt, nomor) }
     })
     RUMUS-PECAH.update(false)
   })
@@ -994,8 +1001,9 @@
   })
 }
 #let rumus-blok(it, lebar, nomor: none) = {
-  let w = if nomor == none { 0pt } else { measure(text(11pt, nomor)).width + 6pt }
-  let ruang = lebar - 2 * w
+  let label-nom = if nomor == none { none } else { text(font: _FONT-TEKS.get(), size: 11pt, nomor) }
+  let w = if label-nom == none { 0pt } else { measure(label-nom).width + 6pt }
+  let ruang = calc.max(lebar - 2 * w, 40pt)
   let alami = measure(math.equation(math.display(it.body), block: false)).width
   if alami > ruang / 0.8 {
     let terlebar = potongan-terlebar(it)
@@ -1003,14 +1011,29 @@
       return rumus-baris(it, nomor)
     }
   }
-  if nomor == none { return it }
-  grid(columns: (w, 1fr, w), column-gutter: 0pt, align: (left + horizon, center + horizon, right + horizon),
-    [], it, text(11pt, nomor))
+  let lebar-eq = measure(it).width
+  let eq-isi = if lebar-eq > ruang {
+    scale(ruang / lebar-eq * 100%, reflow: true, it)
+  } else { it }
+  let konten = if label-nom == none { eq-isi } else {
+    grid(columns: (w, 1fr, w), column-gutter: 0pt,
+      align: (left + horizon, center + horizon, right + horizon),
+      [], eq-isi, label-nom)
+  }
+  let h = measure(block(width: lebar, konten)).height
+  block(width: 100%, height: calc.ceil((h + 12pt) / 11pt - 0.001) * 11pt, above: 0pt,
+    below: 0pt, breakable: false, align(horizon, konten))
 }
-#let rumus-nomor(nomor, isi) = layout(uk => context {
-  let eq = isi-rumus(isi)
-  if eq == none { isi } else { rumus-blok(eq, uk.width, nomor: nomor) }
-})
+#let rumus-nomor(nomor, isi) = {
+  let n = _nomor-rumus-int(nomor)
+  if n != none { RUMUS-COUNTER.update(n) }
+  DI-RUMUS-NOMOR.update(true)
+  layout(uk => context {
+    let eq = isi-rumus(isi)
+    if eq == none { isi } else { rumus-blok(eq, uk.width, nomor: nomor) }
+  })
+  DI-RUMUS-NOMOR.update(false)
+}
 
 // FIX-RUMUS-TEKS: persamaan yang diketik sebagai teks: tegak, rata kiri dengan indent menggantung,
 // tidak diregangkan; jarak atas/bawah satu baris agar tetap di grid 11 pt.
@@ -1039,22 +1062,28 @@
   // FIX-FONT-CFG: font diambil dari config jurnal agar QA "unknown font" akurat
   set text(font: cfg.at("font", default: FONT), size: 11pt, fill: warna-teks, lang: "en",
     top-edge: tepi-atas, bottom-edge: tepi-bawah, hyphenate: cfg.at("hyphenate", default: true))
+  _FONT-TEKS.update(cfg.at("font", default: FONT))
+  RUMUS-COUNTER.update(0)
   show math.equation: set text(font: cfg.at("font_math", default: FONT-MATH))
   show math.equation.where(block: false): rumus-sebaris
   // FIX-GRID-RUMUS: rumus display menempati kelipatan tepat 11pt (min. 6pt jarak atas+bawah,
   // rumus di tengah) agar baris sesudahnya tetap sejajar dengan baris kolom sebelahnya.
   // FIX-RUMUS-LEBAR: rumus yang lebih lebar dari kolom diperkecil proporsional agar muat.
-  show math.equation.where(block: true): it => context { if DI-TABEL.get() { align(start, box(math.equation(it.body, block: false))) } else { layout(ukuran => {
-    let pecah = rumus-blok(it, ukuran.width)
-    if pecah != it { return pecah }
-    let lebar = measure(it).width
-    let isi = if lebar > ukuran.width {
-      scale(ukuran.width / lebar * 100%, reflow: true, it)
-    } else { it }
-    let h = measure(block(width: ukuran.width, isi)).height
-    block(width: 100%, height: calc.ceil((h + 12pt) / 11pt - 0.001) * 11pt, above: 0pt,
-      below: 0pt, breakable: false, align(horizon, isi))
-  }) } }
+  show math.equation.where(block: true): it => context {
+    if DI-TABEL.get() {
+      align(start, box(math.equation(it.body, block: false)))
+    } else if DI-RUMUS-NOMOR.get() {
+      it
+    } else {
+      RUMUS-COUNTER.step()
+      DI-RUMUS-NOMOR.update(true)
+      context {
+        let nom = "(" + str(RUMUS-COUNTER.get().first()) + ")"
+        layout(ukuran => rumus-blok(it, ukuran.width, nomor: nom))
+      }
+      DI-RUMUS-NOMOR.update(false)
+    }
+  }
   set par(justify: true, leading: 0pt, spacing: 0pt,
     first-line-indent: (amount: 25pt, all: true))
   set block(spacing: 0pt)

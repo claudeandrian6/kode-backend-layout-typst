@@ -1926,6 +1926,430 @@ class LayoutFixesTest(unittest.TestCase):
         self.assertTrue(scale_cands, cands)
         self.assertLess(scale_cands[0], 0.91, scale_cands)
 
+    def _docx_blocks_from_xml(self, body_xml):
+        import io
+        import zipfile
+
+        ns = (
+            'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+            'xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"'
+        )
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr(
+                "[Content_Types].xml",
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                '<Default Extension="xml" ContentType="application/xml"/>'
+                '<Override PartName="/word/document.xml" '
+                'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+                "</Types>",
+            )
+            z.writestr(
+                "_rels/.rels",
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" '
+                'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+                'Target="word/document.xml"/></Relationships>',
+            )
+            z.writestr(
+                "word/document.xml",
+                f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                f"<w:document {ns}><w:body>{body_xml}</w:body></w:document>",
+            )
+        with tempfile.TemporaryDirectory(dir=BASE, prefix="test-docx-eq-") as td:
+            p = Path(td) / "eq.docx"
+            p.write_bytes(buf.getvalue())
+            out = subprocess.check_output(["pandoc", str(p), "-t", "json"], text=True)
+        return json.loads(out)["blocks"]
+
+    def test_equation_scenario1_unnumbered_detection_and_guards(self):
+        xml = (
+            '<w:p><m:oMathPara><m:oMath><m:r><m:t>E=mc^2</m:t></m:r></m:oMath></m:oMathPara></w:p>'
+            '<w:p><m:oMath><m:r><m:t>F=ma</m:t></m:r></m:oMath></w:p>'
+            '<w:p><m:oMath><m:r><m:t>y≈kx</m:t></m:r></m:oMath></w:p>'
+            '<w:p><m:oMath><m:r><m:t>f(x)</m:t></m:r></m:oMath></w:p>'
+            '<w:p><w:r><w:t xml:space="preserve">where </w:t></w:r>'
+            '<m:oMath><m:r><m:t>x=1</m:t></m:r></m:oMath>'
+            '<w:r><w:t xml:space="preserve"> is a constant.</w:t></w:r></w:p>'
+        )
+        blks = self._docx_blocks_from_xml(xml)
+        self.assertEqual(engine.rumus_bernomor(blks[0]["c"]), (r"E = mc\hat{}2", None))
+        self.assertEqual(engine.rumus_bernomor(blks[1]["c"]), ("F = ma", None))
+        r_approx = engine.rumus_bernomor(blks[2]["c"])
+        self.assertIsNotNone(r_approx)
+        self.assertIsNone(r_approx[1])
+        self.assertIsNone(engine.rumus_bernomor(blks[3]["c"]))
+        self.assertIsNone(engine.rumus_bernomor(blks[4]["c"]))
+
+        # Guard: inline variable followed immediately by parenthetical with no separator or operator
+        self.assertIsNone(
+            engine.rumus_bernomor([{"t": "Math", "c": [{"t": "InlineMath"}, "x"]}, {"t": "Str", "c": "(1)"}])
+        )
+        # Guard: inside-TeX operand "x = 2 + (1)" with single space after '+' must NOT split "(1)" as eq number
+        self.assertEqual(
+            engine.rumus_bernomor([{"t": "Math", "c": [{"t": "DisplayMath"}, "x = 2 + (1)"]}]),
+            ("x = 2 + (1)", None),
+        )
+        # Standalone unnumbered equation inside Strong with trailing punctuation
+        self.assertEqual(
+            engine.rumus_bernomor([
+                {"t": "Strong", "c": [{"t": "Math", "c": [{"t": "InlineMath"}, r"a = \frac{1}{2}"]}]},
+                {"t": "Str", "c": ","},
+            ]),
+            (r"a = \frac{1}{2}", None),
+        )
+
+    def test_equation_scenario2_three_column_table_variants(self):
+        def tbl_xml(rows_specs):
+            rows_xml = []
+            for cells, widths in rows_specs:
+                grid = "".join(f'<w:gridCol w:w="{w}"/>' for w in widths)
+                tcs = "".join(
+                    f'<w:tc><w:tcPr><w:tcW w:w="{w}" w:type="dxa"/></w:tcPr>{c}</w:tc>'
+                    for c, w in zip(cells, widths)
+                )
+                rows_xml.append(f"<w:tr>{tcs}</w:tr>")
+            return (
+                '<w:tbl><w:tblPr><w:tblW w:w="9000" w:type="dxa"/></w:tblPr>'
+                f'<w:tblGrid>{grid}</w:tblGrid>{"".join(rows_xml)}</w:tbl>'
+            )
+
+        def om(t):
+            return f"<m:oMath><m:r><m:t>{t}</m:t></m:r></m:oMath>"
+
+        def omp(t):
+            return f"<m:oMathPara>{om(t)}</m:oMathPara>"
+
+        w3 = (1500, 6000, 1500)
+        w2 = (7500, 1500)
+        doc_xml = "".join([
+            tbl_xml([(["<w:p/>", f"<w:p>{omp('E=mc^2')}</w:p>", "<w:p><w:r><w:t>(1)</w:t></w:r></w:p>"], w3)]),
+            tbl_xml([(["<w:p/>", f"<w:p>{om('F=ma')}</w:p>", "<w:p/>"], w3)]),
+            tbl_xml([(["<w:p/>", f"<w:p>{om('a+b=c')}<w:r><w:t>,</w:t></w:r></w:p>", "<w:p><w:r><w:t>(2)</w:t></w:r></w:p>"], w3)]),
+            tbl_xml([(["<w:p/>", f"<w:p>{om('x=y+1')}</w:p>", "<w:p><w:r><w:t>[3]</w:t></w:r></w:p>"], w3)]),
+            tbl_xml([(["<w:p/>", f"<w:p>{om('x=y+2')}</w:p>", "<w:p><w:r><w:t>4</w:t></w:r></w:p>"], w3)]),
+            tbl_xml([(["<w:p/>", f"<w:p>{om('x=y+3')}</w:p>", "<w:p><w:r><w:t>Eq. (5)</w:t></w:r></w:p>"], w3)]),
+            tbl_xml([(["<w:p/>", f"<w:p>{om('x=y+4')}</w:p>", "<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>(6)</w:t></w:r></w:p>"], w3)]),
+            tbl_xml([([f"<w:p>{om('y=ax+b')}</w:p>", "<w:p><w:r><w:t>(7)</w:t></w:r></w:p>"], w2)]),
+            # Real data table with header row must NOT be treated as equation table
+            tbl_xml([
+                (["<w:p><w:r><w:t>Formula</w:t></w:r></w:p>", "<w:p><w:r><w:t>Value</w:t></w:r></w:p>"], w2),
+                ([f"<w:p>{om('x+y')}</w:p>", "<w:p><w:r><w:t>4</w:t></w:r></w:p>"], w2),
+            ]),
+        ])
+        tbls = self._docx_blocks_from_xml(doc_xml)
+        expected = ["1", None, "2", "3", "4", "5", "6", "7"]
+        for i, exp_num in enumerate(expected):
+            res = engine._tabel_rumus(tbls[i])
+            self.assertIsNotNone(res, f"table {i} failed")
+            self.assertEqual(len(res), 1)
+            self.assertEqual(res[0]["nomor"], exp_num, f"table {i} mismatch")
+        self.assertIsNone(engine._tabel_rumus(tbls[8]))
+
+    def test_equation_scenario3_tab_and_manual_spaces_variants(self):
+        def om(t):
+            return f"<m:oMath><m:r><m:t>{t}</m:t></m:r></m:oMath>"
+
+        def omp(t):
+            return f"<m:oMathPara>{om(t)}</m:oMathPara>"
+
+        xml = "".join([
+            f"<w:p>{om('E=mc^2')}<w:r><w:tab/></w:r><w:r><w:t>(1)</w:t></w:r></w:p>",
+            f"<w:p><w:r><w:tab/></w:r>{om('F=ma')}<w:r><w:tab/></w:r><w:r><w:t>(2)</w:t></w:r></w:p>",
+            f'<w:p>{om("a^2+b^2=c^2")}<w:r><w:t xml:space="preserve">   \u00a0  (3)</w:t></w:r></w:p>',
+            f"<w:p>{om('E=hf')}<w:r><w:t>,</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>(4)</w:t></w:r></w:p>",
+            f"<w:p>{om('p=mv')}<w:r><w:tab/></w:r><w:r><w:t>[5]</w:t></w:r></w:p>",
+            f"<w:p>{om('x+y=z')}<w:r><w:tab/></w:r><w:r><w:t>Eq. (6)</w:t></w:r></w:p>",
+            f'<w:p>{om("v=ir")}<w:r><w:t xml:space="preserve"> ... (7)</w:t></w:r></w:p>',
+            f'<w:p>{om("q=mc")}<w:r><w:ptab w:relativeTo="margin" w:alignment="right" w:leader="none"/></w:r><w:r><w:t>(8)</w:t></w:r></w:p>',
+            '<w:p><m:oMath><m:r><m:t>E=mc^2</m:t></m:r><m:r><m:rPr><m:nor/></m:rPr><m:t xml:space="preserve">    (9)</m:t></m:r></m:oMath></w:p>',
+            '<w:p><m:oMath><m:r><m:t>a+b=c</m:t></m:r><m:r><m:rPr><m:nor/></m:rPr><m:t xml:space="preserve">\t(10)</m:t></m:r></m:oMath></w:p>',
+            f"<w:p>{omp('E=mc^2#(11)')}</w:p>",
+            f"<w:p>{om('a=b')}<w:r><w:t>, </w:t></w:r>{om('c=d')}<w:r><w:tab/></w:r><w:r><w:t>(12)</w:t></w:r></w:p>",
+            f"<w:p>{om('y=kx')}<w:r><w:tab/></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>(13)</w:t></w:r></w:p>",
+        ])
+        blks = self._docx_blocks_from_xml(xml)
+        for idx in range(13):
+            rb = engine.rumus_bernomor(blks[idx]["c"])
+            self.assertIsNotNone(rb, f"case {idx + 1} failed: {blks[idx]}")
+            self.assertEqual(rb[1], str(idx + 1), f"case {idx + 1} number mismatch: {rb}")
+            self.assertNotIn(f"({idx + 1})", rb[0])
+            self.assertNotIn(r"\#", rb[0])
+
+    def test_equation_typst_auto_and_manual_numbering_and_grid_alignment(self):
+        import shutil
+
+        cfg_files = sorted((BASE / "jurnal").glob("*/config.json"))
+        self.assertTrue(cfg_files, "No journal config found")
+        cfg = json.loads(cfg_files[0].read_text(encoding="utf-8"))
+        cfg["penempatan_lebar"] = "di-tempat"
+
+        with tempfile.TemporaryDirectory(dir=BASE, prefix="test-eq-typst-") as td:
+            td_path = Path(td)
+            shutil.copy(BASE / "template_jurnal.typ", td_path / "template_jurnal.typ")
+            for k in ("logo_jurnal", "logo_penerbit", "logo_lisensi", "logo_orcid"):
+                v = cfg.get(k)
+                if isinstance(v, str) and v:
+                    src = BASE / v.lstrip("/")
+                    if src.exists():
+                        dst = td_path / v.lstrip("/")
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy(src, dst)
+                        cfg[k] = "/" + v.lstrip("/")
+            (td_path / "cfg.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+            main_typ = r'''
+#import "template_jurnal.typ": *
+#let cfg = json("cfg.json")
+#let meta = (
+  judul: "Test Three Equation Scenarios",
+  judul_kalimat: "Test three equation scenarios",
+  sitasi_penulis: "Author, A.",
+  penulis: ((nama: "A. Author", afiliasi: "1", koresponden: true, email: "a@test.org"),),
+  afiliasi: ("Test Univ",),
+  abstrak: "Abstract text for testing three equation scenarios cleanly.",
+  kata_kunci: ("equations", "typst"),
+  terbitan: (volume: 1, nomor: 1, halaman_awal: 1, edisi: "Jan", tahun: 2026),
+  riwayat: (diterima: "1 Jan 2026", direvisi: "2 Jan 2026", disetujui: "3 Jan 2026"),
+  doi: "10.0000/test",
+)
+#artikel(cfg, meta)[
+#columns(2)[
+= #pm(1);INTRODUCTION#pe(1)
+
+#pm(2);First narrative line introducing scenario one auto equation below with enough words to wrap.#pe(2)
+
+#pm(3);$ E = m c^2 $#pe(3)
+
+#pm(4);#h(-25pt)where narrative resumes on the exact grid after equation one and introduces two.#pe(4)
+
+#pm(5);$ F = m a $#pe(5)
+
+#pm(6);Now a manual equation numbered three follows cleanly.#pe(6)
+
+#pm(7);#rumus-nomor("(3)")[$ "Throughput" = S / T $]#pe(7)
+
+#pm(8);Subsequent auto equation must become four without duplicate.#pe(8)
+
+#pm(9);$ a^2 + b^2 = c^2 $#pe(9)
+
+#pm(10);Long equation breaking across lines must auto number five.#pe(10)
+
+#pm(11);$ Y_(i t) = beta_0 + beta_1 X_(1 i t) + beta_2 X_(2 i t) + beta_3 X_(3 i t) + beta_4 X_(4 i t) + beta_5 X_(5 i t) + epsilon_(i t) $#pe(11)
+
+#pm(12);Manual sub-equation 7a then next auto equation must become 8.#pe(12)
+
+#pm(13);#rumus-nomor("(7a)")[$ P = P' $]#pe(13)
+
+#pm(14);$ "Hash"(P) = "Hash"(P') $#pe(14)
+
+#pm(15);Final narrative line with inline math $x + y = z$ that is never numbered.#pe(15)
+
+#tabel(jumlah-kolom: 2, penuh: false, kepala: 1, di-tempat: true, label: [Table 1.], isi: [Formula in table])[
+#table(columns: 2, [Name], [Formula], [Linear], [$ y = m x + b $])
+]
+]
+]
+'''
+            mp = td_path / "main.typ"
+            pp = td_path / "main.pdf"
+            mp.write_text(main_typ, encoding="utf-8")
+            r = subprocess.run(
+                [engine.TYPST, "compile", "--root", str(td_path), "--font-path", str(BASE / "font"), str(mp), str(pp)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertNotIn("did not converge", r.stderr.lower())
+
+            found_nums = {}
+            narrative_ys = []
+            with fitz.open(pp) as doc:
+                for blk in doc[0].get_text("dict")["blocks"]:
+                    for ln in blk.get("lines", []):
+                        txt = "".join(s["text"] for s in ln["spans"]).strip()
+                        fonts = [s["font"] for s in ln["spans"]]
+                        y = ln["spans"][0]["origin"][1]
+                        if txt in ("(1)", "(2)", "(3)", "(4)", "(5)", "(7a)", "(8)", "(9)"):
+                            found_nums[txt] = (ln["bbox"], fonts)
+                        if any(
+                            txt.startswith(pfx)
+                            for pfx in ("First narrative", "where narrative", "Now a manual", "Subsequent auto", "Long equation", "Manual sub-equation", "Final narrative")
+                        ):
+                            narrative_ys.append(y)
+
+            for lbl in ("(1)", "(2)", "(3)", "(4)", "(5)", "(7a)", "(8)"):
+                self.assertIn(lbl, found_nums, f"Missing equation number {lbl}; found={list(found_nums)}")
+                bbox, fonts = found_nums[lbl]
+                self.assertGreater(bbox[2], 280.0, f"{lbl} not right-aligned: {bbox}")
+                self.assertTrue(all("math" not in fn.lower() for fn in fonts), f"{lbl} used math font: {fonts}")
+            self.assertNotIn("(9)", found_nums, "Table display math or inline math was falsely numbered!")
+
+            ref_y = narrative_ys[0]
+            for ny in narrative_ys[1:]:
+                mod = (ny - ref_y) % 11.0
+                off = min(mod, 11.0 - mod)
+                self.assertLess(off, 0.25, f"Narrative line {ny:.2f} off 11pt grid from {ref_y:.2f}")
+
+    def test_math_tex_sanitizer_repairs_empty_sqrt_and_accents(self):
+        tex_612 = r"\mathbf{d(xᵢ,\ xⱼ)\  = \ \sqrt{}\lbrack\Sigma(m = 1\ldots p)(xᵢₘ\  - \ xⱼₘ)²\rbrack}"
+        repaired = engine._bersihkan_tex_math(tex_612)
+        self.assertEqual(
+            repaired,
+            r"\mathbf{d(xᵢ,\ xⱼ)\  = \ \sqrt{\Sigma(m = 1\ldots p)(xᵢₘ\  - \ xⱼₘ)²}}",
+        )
+        # Verify Pandoc -> Typst + typst compile succeeds on repaired 612 expression
+        ast_doc = {
+            "pandoc-api-version": [1, 23, 1],
+            "meta": {},
+            "blocks": [{"t": "Para", "c": [{"t": "Math", "c": [{"t": "DisplayMath"}, repaired]}]}],
+        }
+        typ_out = subprocess.check_output(
+            ["pandoc", "-f", "json", "-t", "typst", "--wrap=none"],
+            input=json.dumps(ast_doc),
+            text=True,
+        )
+        self.assertIn("sqrt(", typ_out)
+        self.assertNotIn("sqrt()", typ_out)
+        with tempfile.TemporaryDirectory(dir=BASE, prefix="test-612-sqrt-") as td:
+            mp = Path(td) / "eq.typ"
+            pp = Path(td) / "eq.pdf"
+            mp.write_text(typ_out, encoding="utf-8")
+            res = subprocess.run([engine.TYPST, "compile", str(mp), str(pp)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+        # Edge cases & nested repairs
+        self.assertEqual(engine._bersihkan_tex_math(r"\sqrt{}(a + b)"), r"\sqrt{a + b}")
+        self.assertEqual(engine._bersihkan_tex_math(r"\sqrt{} x"), r"\text{√} x")
+        self.assertEqual(engine._bersihkan_tex_math(r"\sqrt[3]{}[x + 1]"), r"\sqrt[3]{x + 1}")
+        self.assertEqual(engine._bersihkan_tex_math(r"\sqrt[3]{}"), r"\sqrt[3]{\;}")
+        self.assertEqual(
+            engine._bersihkan_tex_math(r"\sqrt{}\lbrack a + \sqrt{}\lbrack b \rbrack \rbrack"),
+            r"\sqrt{a + \sqrt{b}}",
+        )
+        self.assertEqual(engine._bersihkan_tex_math(r"\hat{} + \tilde{}"), r"\text{^} + \text{~}")
+        self.assertEqual(engine._bersihkan_tex_math(r"\vec{} + \dot{} + \overline{}"), " +  + ")
+        self.assertEqual(engine._bersihkan_tex_math(r"\frac{}{}"), r"\text{/}")
+        # Valid TeX remains untouched
+        for valid in (r"\sqrt{x^2 + y^2}", r"\frac{S}{T}", r"\hat{y}", r"\vec{v}"):
+            self.assertEqual(engine._bersihkan_tex_math(valid), valid)
+
+        # ubah_isi sanitizes Math nodes automatically in its output AST
+        with tempfile.TemporaryDirectory(dir=BASE, prefix="test-sanit-ast-") as td:
+            out_blks, _ = engine.ubah_isi(
+                [
+                    {"t": "Para", "c": [{"t": "Math", "c": [{"t": "DisplayMath"}, tex_612]}]},
+                    {"t": "Para", "c": [
+                        {"t": "Str", "c": "With"}, {"t": "Space"},
+                        {"t": "Math", "c": [{"t": "InlineMath"}, r"\sqrt{}\lbrack x \rbrack"]},
+                    ]},
+                ],
+                td,
+                {"masalah": [], "peringatan": []},
+                di_tempat=True,
+            )
+        rendered = json.dumps(out_blks, ensure_ascii=False)
+        self.assertNotIn(r"\sqrt{}", rendered)
+        self.assertIn(r"\sqrt{x}", rendered)
+
+    def test_validasi_math_typst_italic_fallback_compiles_cleanly(self):
+        import shutil
+
+        cfg_files = sorted((BASE / "jurnal").glob("*/config.json"))
+        self.assertTrue(cfg_files, "No journal config found")
+        cfg = json.loads(cfg_files[0].read_text(encoding="utf-8"))
+        cfg["penempatan_lebar"] = "di-tempat"
+
+        body = "\n".join([
+            "#pm(1);First narrative line before equations with enough words to wrap nicely.#pe(1)",
+            "",
+            "#pm(2);$ E = m c^2 $#pe(2)",
+            "",
+            r"#pm(26);$ bold(d (x ᵢ , med x ⱼ) med = med sqrt() \[ Sigma (m = 1 dots.h p) \]) $#pe(26)",
+            "",
+            r'#pm(27);#rumus-nomor("(4)")[$ sqrt() + frac(, ) $]#pe(27)',
+            "",
+            r"#pm(28);where $ sqrt() $ costs \$100 in total.#pe(28)",
+        ])
+        lap = {"masalah": [], "peringatan": []}
+        with tempfile.TemporaryDirectory(dir=BASE, prefix="test-math-fb-") as td:
+            td_path = Path(td)
+            fixed_body = engine._validasi_math_typst(body, td, lap)
+            self.assertIn("#pm(2);$ E = m c^2 $#pe(2)", fixed_body)
+            self.assertIn('#rumus-teks[#pm(26);#text(style: "italic")[', fixed_body)
+            self.assertIn('#h(1fr);(4)#pe(27)]', fixed_body)
+            self.assertIn(r"\$100", fixed_body)
+            self.assertEqual(len(lap["peringatan"]), 3, lap["peringatan"])
+
+            shutil.copy(BASE / "template_jurnal.typ", td_path / "template_jurnal.typ")
+            for k in ("logo_jurnal", "logo_penerbit", "logo_lisensi", "logo_orcid"):
+                v = cfg.get(k)
+                if isinstance(v, str) and v:
+                    src = BASE / v.lstrip("/")
+                    if src.exists():
+                        dst = td_path / v.lstrip("/")
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy(src, dst)
+                        cfg[k] = "/" + v.lstrip("/")
+            (td_path / "cfg.json").write_text(json.dumps(cfg), encoding="utf-8")
+            (td_path / "body.typ").write_text(
+                '#import "template_jurnal.typ": *\n#columns(2)[\n= #pm(0);METHOD#pe(0)\n\n'
+                + fixed_body
+                + "\n]\n",
+                encoding="utf-8",
+            )
+            (td_path / "main.typ").write_text(
+                '#import "template_jurnal.typ": *\n'
+                '#let cfg = json("cfg.json")\n'
+                '#let meta = (\n'
+                '  judul: "Test Fallback Compilation",\n'
+                '  judul_kalimat: "Test fallback compilation",\n'
+                '  sitasi_penulis: "Author, A.",\n'
+                '  penulis: ((nama: "A. Author", afiliasi: "1", koresponden: true, email: "a@test.org"),),\n'
+                '  afiliasi: ("Test Univ",),\n'
+                '  abstrak: "Abstract.",\n'
+                '  kata_kunci: ("fallback",),\n'
+                '  terbitan: (volume: 5, nomor: 4, halaman_awal: 502, edisi: "Dec", tahun: 2026),\n'
+                '  riwayat: (diterima: "1 Jan 2026", direvisi: "2 Jan 2026", disetujui: "3 Jan 2026"),\n'
+                '  doi: "10.0000/test",\n'
+                ')\n'
+                '#show: artikel.with(cfg, meta)\n'
+                '#include "body.typ"\n',
+                encoding="utf-8",
+            )
+            font_dir = BASE / ("fonts" if (BASE / "fonts").exists() else "font")
+            res = subprocess.run(
+                [engine.TYPST, "compile", "--root", str(td_path), "--font-path", str(font_dir),
+                 str(td_path / "main.typ"), str(td_path / "out.pdf")],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            with fitz.open(td_path / "out.pdf") as doc:
+                all_lines = [
+                    (
+                        ln["spans"][0]["origin"][1],
+                        "".join(s["text"] for s in ln["spans"]).strip(),
+                        [s["flags"] for s in ln["spans"]],
+                    )
+                    for blk in doc[0].get_text("dict")["blocks"]
+                    for ln in blk.get("lines", [])
+                ]
+            txt_joined = "\n".join(t for _, t, _ in all_lines)
+            self.assertIn("(4)", txt_joined)
+            self.assertIn("$100", txt_joined)
+            fb_line = next(((y, t, fl) for y, t, fl in all_lines if "Σ" in t), None)
+            self.assertIsNotNone(fb_line, all_lines)
+            # Flag bit 1 (value & 2) indicates italic face in MuPDF
+            self.assertTrue(any(f & 2 for f in fb_line[2]), fb_line)
+            narr_line = next(((y, t) for y, t, _ in all_lines if t.startswith("First narrative")), None)
+            self.assertIsNotNone(narr_line)
+            mod = (fb_line[0] - narr_line[0]) % 11.0
+            self.assertLess(min(mod, 11.0 - mod), 0.25)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

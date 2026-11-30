@@ -506,8 +506,83 @@ def is_tabel_caption(t):
 
 
 RE_NOMOR_RUMUS = re.compile(r"^\(\s*(\d{1,3}(?:[\.\-]\d{1,3})?[a-z]?)\s*\)$")
+_ID_RUMUS = r"\d{1,3}(?:[\.\-]\d{1,3})?[a-z]?"
+RE_NOMOR_RUMUS_INPUT = re.compile(
+    r"^(?:(?:Eq|Equation|Pers|Persamaan)\.?\s*)?"
+    r"(?:\(\s*(?P<p>" + _ID_RUMUS + r")\s*\)|\[\s*(?P<b>" + _ID_RUMUS + r")\s*\])$",
+    re.I,
+)
+RE_NOMOR_RUMUS_POLOS = re.compile(r"^(" + _ID_RUMUS + r")$")
+RE_OPERATOR_RUMUS = re.compile(
+    r"=|\\frac|\\sum|\\int|\\prod|\\lim|\\le|\\leq|\\ge|\\geq|<|>|\\approx|\\equiv|"
+    r"\\sim|\\simeq|\\propto|\\neq|\\ne|\\to|\\rightarrow|\\Rightarrow|\\leftrightarrow|"
+    r"\\Leftrightarrow|\\pm|\\mp|\\in|\\subset|\\subseteq|\\sqrt|\\partial|\\nabla|"
+    r"[≤≥≈≠→⇒±×÷∑∫∏√]"
+)
 RE_NOMOR_RUMUS_TEX = re.compile(
-    r"(?:\\[ ,;:!>]|\\q?quad|~|\s|\\text\{\s*\}|&)+\(\s*(\d{1,3}(?:[\.\-]\d{1,3})?[a-z]?)\s*\)\s*$")
+    r"(?:"
+    r"(?P<sep>(?:\\[ ,;:!>]|\\q?quad|~|\s|\\text\{[\s\u00a0\t\.…]*\}|&)+)"
+    r"(?:\\text\{\s*(?:Eq|Equation|Pers|Persamaan)\.?\s*\}\s*)?"
+    r"(?:(?:\\left)?\(\s*(?P<n1>" + _ID_RUMUS + r")\s*(?:\\right)?\)"
+    r"|(?:\\left)?\[\s*(?P<n2>" + _ID_RUMUS + r")\s*(?:\\right)?\])"
+    r"|(?:\\[ ,;:!>]|\\q?quad|~|\s)*\\text\{[\s\u00a0\t\.…]+(?:(?:Eq|Equation|Pers|Persamaan)\.?\s*)?"
+    r"(?:\(\s*(?P<n3>" + _ID_RUMUS + r")\s*\)|\[\s*(?P<n4>" + _ID_RUMUS + r")\s*\])\s*\}"
+    r"|(?:\\[ ,;:!>]|\\q?quad|~|\s)*\\#\s*"
+    r"(?:\\text\{\s*)?(?:(?:\\left)?\(\s*(?P<n5>" + _ID_RUMUS + r")\s*(?:\\right)?\)"
+    r"|(?:\\left)?\[\s*(?P<n6>" + _ID_RUMUS + r")\s*(?:\\right)?\])(?:\s*\})?"
+    r")\s*$",
+    re.I,
+)
+
+
+def _ekstrak_nomor_rumus(teks, izinkan_polos=False):
+    t = re.sub(r"[\s\u00a0\u200b\ufeff]+", " ", teks or "").strip()
+    m = RE_NOMOR_RUMUS_INPUT.match(t)
+    if m:
+        return m.group("p") or m.group("b")
+    if izinkan_polos:
+        mp = RE_NOMOR_RUMUS_POLOS.match(t)
+        if mp:
+            return mp.group(1)
+    return None
+
+
+def _ratakan_inl_rumus(inl):
+    hasil = []
+    for x in (inl or []):
+        if not isinstance(x, dict):
+            continue
+        t = x.get("t")
+        if t in ("Strong", "Emph"):
+            hasil.extend(_ratakan_inl_rumus(x.get("c")))
+        elif t == "Span":
+            c = x.get("c")
+            if isinstance(c, list) and len(c) >= 2:
+                hasil.extend(_ratakan_inl_rumus(c[1]))
+        else:
+            hasil.append(x)
+    return hasil
+
+
+def _pisah_nomor_dalam_tex(tex):
+    m = RE_NOMOR_RUMUS_TEX.search(tex)
+    if not m or m.start() <= 0:
+        return tex, None
+    sep = m.group("sep")
+    if sep == " ":
+        sebelum = tex[:m.start()].rstrip()
+        if re.search(
+            r"(?:[=+\-*/<>,(\[{^_]|\\(?:times|cdot|pm|mp|le|leq|ge|geq|neq|ne|approx|equiv|sim))\s*$",
+            sebelum,
+        ):
+            return tex, None
+    nomor = next(
+        (g for g in (m.group("n1"), m.group("n2"), m.group("n3"), m.group("n4"), m.group("n5"), m.group("n6")) if g),
+        None,
+    )
+    if not nomor:
+        return tex, None
+    return tex[:m.start()], nomor
 
 
 def rumus_teks(t):
@@ -524,35 +599,399 @@ def rumus_teks(t):
 
 
 def rumus_bernomor(inl):
-    """FIX-RUMUS-BERNOMOR: paragraf yang hanya berisi satu rumus (+ nomor "(n)") -> (tex, nomor)
-    atau None. Nomor boleh berupa teks sesudah rumus ("$...$ (1)", dipisah spasi/tab) atau
-    berada di DALAM rumus sesudah spasi manual ("... \\quad\\quad(2)", "...\\ \\ \\ (1)").
-    Rumus tanpa nomor yang berdiri sendiri dan memuat relasi/pecahan juga dijadikan display."""
-    isi = [x for x in inl if x.get("t") not in ("Space", "SoftBreak", "LineBreak")
-           and not (x.get("t") == "Str" and not x["c"].strip())]
-    rumus = [x for x in isi if x.get("t") == "Math"]
-    if len(rumus) != 1:
+    """FIX-RUMUS-BERNOMOR: paragraf yang hanya berisi satu rumus (+ nomor opsional) -> (tex, nomor)
+    atau None. Mendukung:
+    - Skenario 1: rumus berdiri sendiri tanpa nomor (nomor=None -> penomoran otomatis Typst)
+    - Skenario 3: rumus + TAB / spasi manual / NBSP / ptab + nomor "(n)" / "[n]" / "Eq. (n)",
+      termasuk tanda baca penghubung (koma/titik/titik-koma), leader "...", nomor di dalam OMML
+      ("\\text{  (n)}", "\\#(n)", "\\quad(n)"), maupun beberapa fragmen Math bersebelahan."""
+    flat = _ratakan_inl_rumus(inl)
+
+    def _is_ws_inl(x):
+        return x.get("t") in ("Space", "SoftBreak", "LineBreak") or (
+            x.get("t") == "Str" and not re.sub(r"[\s\u00a0\u200b\ufeff]+", "", x["c"])
+        )
+
+    idx_math = [i for i, x in enumerate(flat) if x.get("t") == "Math"]
+    if not idx_math:
         return None
-    tex = rumus[0]["c"][1]
-    sisa = [x for x in isi if x is not rumus[0]]
-    nomor = None
-    if sisa:
-        if isi[0] is not rumus[0]:
-            return None
-        teks_sisa = "".join(stringify(x) for x in sisa).strip()
-        m = RE_NOMOR_RUMUS.match(teks_sisa)
-        if not m:
-            return None
-        nomor = m.group(1)
+    if any(not _is_ws_inl(x) for x in flat[:idx_math[0]]):
+        return None
+
+    if len(idx_math) == 1:
+        tex = flat[idx_math[0]]["c"][1]
+        is_display = flat[idx_math[0]]["c"][0]["t"] == "DisplayMath"
     else:
-        m = RE_NOMOR_RUMUS_TEX.search(tex)
-        if m and m.start() > 0:
-            nomor, tex = m.group(1), tex[:m.start()]
-    if nomor is None and rumus[0]["c"][0]["t"] != "DisplayMath" and \
-            not re.search(r"=|\\frac|\\sum|\\int|\\prod|\\lim|\\le|\\ge|<|>", tex):
+        bagian = [flat[idx_math[0]]["c"][1]]
+        for k in range(len(idx_math) - 1):
+            gap = flat[idx_math[k] + 1 : idx_math[k + 1]]
+            g_txt = re.sub(
+                r"[\s\u00a0\u200b\ufeff]+", "",
+                "".join(stringify(x) for x in gap if not _is_ws_inl(x)),
+            )
+            if not re.match(r"^[,;:=+\-−×·/()\[\]]{0,3}$", g_txt):
+                return None
+            if g_txt == ",":
+                bagian.append(r",\quad " + flat[idx_math[k + 1]]["c"][1])
+            elif g_txt == ";":
+                bagian.append(r";\quad " + flat[idx_math[k + 1]]["c"][1])
+            elif g_txt:
+                bagian.append(f" {g_txt} " + flat[idx_math[k + 1]]["c"][1])
+            else:
+                bagian.append(r"\quad " + flat[idx_math[k + 1]]["c"][1])
+        tex = "".join(bagian)
+        is_display = any(flat[i]["c"][0]["t"] == "DisplayMath" for i in idx_math)
+
+    sisa_raw = flat[idx_math[-1] + 1 :]
+    sisa_non_ws = [x for x in sisa_raw if not _is_ws_inl(x)]
+    teks_sisa = re.sub(r"[\u200b\ufeff]+", "", "".join(stringify(x) for x in sisa_non_ws)).strip()
+
+    first_non_ws_str = next((x["c"] for x in sisa_non_ws if x.get("t") == "Str"), "")
+    ada_pemisah = (
+        any(_is_ws_inl(x) for x in sisa_raw[: len(sisa_raw) - len(sisa_non_ws)])
+        or any(_is_ws_inl(x) for x in sisa_raw)
+        or bool(re.match(r"^(?:[\s\u00a0]|[,;:]|\.{2,}|\u2026+)", first_non_ws_str))
+    )
+
+    nomor = None
+    if not teks_sisa or teks_sisa in (",", ".", ";"):
+        tex, nomor = _pisah_nomor_dalam_tex(tex)
+    else:
+        teks_num = re.sub(r"^(?:[,;:]|\.{1,}|\u2026+)[\s\u00a0]*", "", teks_sisa).strip()
+        if teks_num != teks_sisa and re.match(r"^(?:\.{2,}|\u2026+)", teks_sisa):
+            ada_pemisah = True
+        nomor = _ekstrak_nomor_rumus(teks_num, izinkan_polos=False)
+        if nomor is None:
+            return None
+        if not ada_pemisah and not is_display and not RE_OPERATOR_RUMUS.search(tex):
+            return None
+
+    if nomor is None and not is_display and not RE_OPERATOR_RUMUS.search(tex):
         return None
     tex = re.sub(r"(?:\\[ ,;:!]|\\q?quad|~|\s)+$", "", tex)
+    if not tex.strip():
+        return None
     return tex, nomor
+
+
+def _ambil_grup_berimbang(s, pos):
+    """Ambil grup argumen berimbang sesudah perintah TeX (mis. ``\\lbrack ... \\rbrack``,
+    ``(...)``, ``[...]``) mulai indeks ``pos``; kembalikan ``(isi, akhir)`` atau ``None``."""
+    n = len(s)
+    while pos < n:
+        if s[pos] in (" ", "\t"):
+            pos += 1
+        elif s.startswith("\\ ", pos):
+            pos += 2
+        else:
+            break
+    if pos >= n:
+        return None
+    pasangan = (
+        (r"\left\lbrack", r"\right\rbrack"),
+        (r"\left[", r"\right]"),
+        (r"\lbrack", r"\rbrack"),
+        (r"\left(", r"\right)"),
+        (r"\left\{", r"\right\}"),
+        ("[", "]"),
+        ("(", ")"),
+        (r"\{", r"\}"),
+    )
+    buka, tutup = next(((b, t) for b, t in pasangan if s.startswith(b, pos)), (None, None))
+    if not buka:
+        return None
+    i = pos + len(buka)
+    awal_isi = i
+    depth = 1
+    tunggal = len(buka) == 1
+    while i < n:
+        if tunggal and s[i] == "\\":
+            i += 2
+            continue
+        if s.startswith(tutup, i):
+            depth -= 1
+            if depth == 0:
+                isi = s[awal_isi:i]
+                return (isi, i + len(tutup)) if isi.strip() else None
+            i += len(tutup)
+        elif s.startswith(buka, i):
+            depth += 1
+            i += len(buka)
+        else:
+            i += 1
+    return None
+
+
+def _bersihkan_tex_math(tex):
+    """Perbaiki konstruksi TeX berargumen kosong dari OMML Word (mis. ``\\sqrt{}\\lbrack ... \\rbrack``)
+    agar Pandoc menghasilkan sintaks math Typst yang valid dan tidak gagal kompilasi."""
+    if not tex:
+        return tex
+    pola_sqrt = re.compile(r"\\sqrt(\[[^\[\]]*\])?\{\s*\}")
+    for _ in range(16):
+        m = pola_sqrt.search(tex)
+        if not m:
+            break
+        opt = m.group(1) or ""
+        grup = _ambil_grup_berimbang(tex, m.end())
+        if grup:
+            isi, akhir = grup
+            isi_bersih = _bersihkan_tex_math(isi).strip()
+            ganti = f"\\sqrt{opt}{{{isi_bersih}}}"
+            tex = tex[:m.start()] + ganti + tex[akhir:]
+        else:
+            ganti = f"\\sqrt{opt}{{\\;}}" if opt else r"\text{√}"
+            tex = tex[:m.start()] + ganti + tex[m.end():]
+    tex = re.sub(r"\\hat\{\s*\}", r"\\text{^}", tex)
+    tex = re.sub(r"\\tilde\{\s*\}", r"\\text{~}", tex)
+    tex = re.sub(
+        r"\\(?:vec|dot|ddot|dddot|acute|grave|breve|check|overline|underline|"
+        r"widehat|widetilde|overbrace|underbrace|cancel)\{\s*\}",
+        "",
+        tex,
+    )
+    tex = re.sub(r"\\(?:d|t)?frac\{\s*\}\{\s*\}", r"\\text{/}", tex)
+    tex = re.sub(r"\\((?:d|t)?frac)\{\s*\}\{", r"\\\1{\\;}{", tex)
+    tex = re.sub(r"\\((?:d|t)?frac)\{([^{}]+)\}\{\s*\}", r"\\\1{\2}{\\;}", tex)
+    tex = re.sub(r"\\(?:mathbf|mathrm|mathit|mathsf|mathtt|mathcal|mathbb|operatorname)\{\s*\}", "", tex)
+    return tex
+
+
+def _sanitasi_math_ast(node):
+    """Terapkan ``_bersihkan_tex_math`` pada seluruh node ``Math`` dalam AST Pandoc."""
+    if isinstance(node, list):
+        for x in node:
+            _sanitasi_math_ast(x)
+    elif isinstance(node, dict):
+        if node.get("t") == "Math" and isinstance(node.get("c"), list) and len(node["c"]) >= 2:
+            node["c"][1] = _bersihkan_tex_math(node["c"][1])
+        else:
+            for v in node.values():
+                _sanitasi_math_ast(v)
+
+
+def _cari_span_math_typst(teks):
+    """Temukan rentang ``$...$`` Typst secara akurat (mengabaikan ``\\$`` dan string ``\"...\"``).
+    Mengembalikan daftar ``(start, end, inner, is_display)``."""
+    spans = []
+    n = len(teks)
+    i = 0
+    in_str = False
+    while i < n:
+        ch = teks[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == '"':
+            in_str = not in_str
+            i += 1
+            continue
+        if not in_str and ch == "$":
+            start = i
+            j = i + 1
+            in_mstr = False
+            closed = False
+            while j < n:
+                mc = teks[j]
+                if mc == "\\":
+                    j += 2
+                    continue
+                if mc == '"':
+                    in_mstr = not in_mstr
+                    j += 1
+                    continue
+                if not in_mstr and mc == "$":
+                    inner = teks[start + 1 : j]
+                    is_disp = inner.startswith(" ") and inner.endswith(" ")
+                    spans.append((start, j + 1, inner, is_disp))
+                    i = j + 1
+                    closed = True
+                    break
+                if not in_mstr and teks.startswith("\n\n", j):
+                    break
+                j += 1
+            if not closed:
+                endl = teks.find("\n", start + 1)
+                end = n if endl == -1 else endl
+                spans.append((start, end, teks[start + 1 : end], True))
+                i = end
+            continue
+        i += 1
+    return spans
+
+
+def _uji_math_typst(daftar_expr, workdir):
+    """Kembalikan himpunan ekspresi math Typst unik yang gagal dikompilasi Typst."""
+    unik = list(dict.fromkeys(e for e in daftar_expr if e))
+    if not unik:
+        return set()
+
+    def _kompilasi_batch(items):
+        tmp_typ = os.path.join(workdir, "_cek_math_tmp.typ")
+        tmp_pdf = os.path.join(workdir, "_cek_math_tmp.pdf")
+        try:
+            with open(tmp_typ, "w", encoding="utf-8") as f:
+                f.write("#set page(width: 200mm, height: auto)\n" + "\n\n".join(items) + "\n")
+            rc, _, _ = jalankan([
+                TYPST, "compile", "--root", BASE,
+                "--font-path", os.path.join(BASE, "fonts"), tmp_typ, tmp_pdf,
+            ])
+            return rc == 0
+        finally:
+            for p in (tmp_typ, tmp_pdf):
+                if os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+
+    if _kompilasi_batch(unik):
+        return set()
+    gagal = set()
+
+    def _isolasi(sub):
+        if not sub or _kompilasi_batch(sub):
+            return
+        if len(sub) == 1:
+            gagal.add(sub[0])
+            return
+        mid = len(sub) // 2
+        _isolasi(sub[:mid])
+        _isolasi(sub[mid:])
+
+    _isolasi(unik)
+    return gagal
+
+
+def _escape_typst_teks_fallback(s):
+    return "".join(("\\" + c if c in '\\#*_[]$<>@`' else c) for c in s)
+
+
+_SIMBOL_TYPST_KE_TEKS = (
+    ("plus.minus", "±"), ("dot.op", "·"), ("lt.eq", "≤"), ("gt.eq", "≥"),
+    ("eq.not", "≠"), ("arrow.r", "→"), ("dots.h", "…"), ("dots.c", "…"),
+    ("Sigma", "Σ"), ("Delta", "Δ"), ("Omega", "Ω"),
+    ("sigma", "σ"), ("mu", "μ"), ("alpha", "α"), ("beta", "β"),
+    ("gamma", "γ"), ("delta", "δ"), ("epsilon", "ε"), ("lambda", "λ"),
+    ("theta", "θ"), ("pi", "π"), ("omega", "ω"), ("rho", "ρ"),
+    ("tau", "τ"), ("phi", "φ"), ("psi", "ψ"), ("eta", "η"), ("chi", "χ"),
+    ("times", "×"), ("approx", "≈"), ("infinity", "∞"), ("prime", "′"),
+    ("sum", "∑"), ("integral", "∫"), ("product", "∏"), ("in", "∈"),
+)
+
+
+def _math_typst_ke_teks_italic(inner):
+    """Konversi ekspresi math Typst yang rusak menjadi teks biasa yang aman di-render italic."""
+    t = inner.strip()
+    t = re.sub(r"\broot\s*\([^,()]*,\s*\)", "√", t)
+    t = re.sub(r"\bsqrt\s*\(\s*\)", "√", t)
+    t = re.sub(r"\b(?:med|thin|thick|quad|wide)\b", " ", t)
+    t = re.sub(r"\\([\/\[\]\(\)\{\}])", r"\1", t)
+    for k, v in _SIMBOL_TYPST_KE_TEKS:
+        t = re.sub(r"(?<![A-Za-z0-9_.])" + re.escape(k) + r"(?![A-Za-z0-9_])", v, t)
+    pola_bungkus = re.compile(r"\b(bold|italic|upright|lr|abs|norm|sqrt)\(")
+    for _ in range(16):
+        m = pola_bungkus.search(t)
+        if not m:
+            break
+        fn = m.group(1)
+        i = m.end()
+        depth = 1
+        while i < len(t) and depth > 0:
+            if t[i] == "(":
+                depth += 1
+            elif t[i] == ")":
+                depth -= 1
+            i += 1
+        if depth != 0:
+            t = t[:m.start()] + ("√(" if fn == "sqrt" else "") + t[m.end():]
+        else:
+            isi = t[m.end() : i - 1].strip()
+            ganti = f"√({isi})" if fn == "sqrt" else isi
+            t = t[:m.start()] + ganti + t[i:]
+    t = re.sub(r"\s*,\s*", ", ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    if not t:
+        t = "[persamaan]"
+    return _escape_typst_teks_fallback(t)
+
+
+def _validasi_math_typst(body, workdir, laporan=None):
+    """Uji ekspresi math di ``body`` memakai Typst; ekspresi yang gagal dikompilasi
+    otomatis dialihkan ke teks miring (italic) agar dokumen tetap bisa dirender."""
+    if not body:
+        return body
+
+    def _ganti_raw_tex(m):
+        pm_pfx = m.group(1) or ""
+        isi_tex = m.group(2).strip()
+        pe_sfx = m.group(3) or ""
+        teks_aman = _escape_typst_teks_fallback(re.sub(r"\s+", " ", isi_tex))
+        if laporan is not None:
+            laporan["peringatan"].append(
+                "Persamaan gagal dikompilasi Pandoc dan dialihkan ke teks miring (italic): {}".format(isi_tex[:80])
+            )
+        return f'#rumus-teks[{pm_pfx}#text(style: "italic")[{teks_aman}]{pe_sfx}]'
+
+    body = re.sub(
+        r'(?m)^(#pm\(\d+\);)?\\\$\\\$([^\n]*\\[^\n]*)\\\$\\\$(#pe\(\d+\))?\s*$',
+        _ganti_raw_tex,
+        body,
+    )
+
+    spans = _cari_span_math_typst(body)
+    if not spans:
+        return body
+    gagal = _uji_math_typst([body[s:e] for s, e, _, _ in spans], workdir)
+    if not gagal:
+        return body
+
+    re_sebelum_nomor = re.compile(r'(#pm\(\d+\);)?#rumus-nomor\("([^"]+)"\)\[$')
+    re_sesudah_nomor = re.compile(r'^\]\s*(#pe\(\d+\))?')
+    re_sebelum_pm = re.compile(r'^[ \t]*(#pm\(\d+\);)?$')
+    re_sesudah_pe = re.compile(r'^[ \t]*(#pe\(\d+\))?[ \t]*$')
+
+    catat = set()
+    for start, end, inner, is_display in reversed(spans):
+        expr = body[start:end]
+        if expr not in gagal:
+            continue
+        teks_aman = _math_typst_ke_teks_italic(inner)
+        if expr not in catat and laporan is not None:
+            catat.add(expr)
+            laporan["peringatan"].append(
+                "Persamaan gagal dikompilasi Typst dan dialihkan ke teks miring (italic): {}".format(
+                    re.sub(r"\s+", " ", inner.strip())[:80]
+                )
+            )
+        # Kasus A: #rumus-nomor("(n)")[$ ... $]
+        awal_baris = body.rfind("\n", 0, start) + 1
+        akhir_baris = body.find("\n", end)
+        if akhir_baris == -1:
+            akhir_baris = len(body)
+        m_pre_nom = re_sebelum_nomor.search(body[awal_baris:start])
+        m_post_nom = re_sesudah_nomor.match(body[end:akhir_baris])
+        if m_pre_nom and m_post_nom and body[awal_baris : awal_baris + m_pre_nom.start()].strip() == "" \
+                and body[end + m_post_nom.end() : akhir_baris].strip() == "":
+            pm_pfx = m_pre_nom.group(1) or ""
+            nom = m_pre_nom.group(2)
+            pe_sfx = m_post_nom.group(1) or ""
+            rep = f'#rumus-teks[{pm_pfx}#text(style: "italic")[{teks_aman}]#h(1fr);{nom}{pe_sfx}]'
+            body = body[:awal_baris] + rep + body[akhir_baris:]
+            continue
+        # Kasus B: rumus display berdiri sendiri pada satu baris
+        if is_display:
+            m_pm = re_sebelum_pm.match(body[awal_baris:start])
+            m_pe = re_sesudah_pe.match(body[end:akhir_baris])
+            if m_pm and m_pe:
+                pm_pfx = m_pm.group(1) or ""
+                pe_sfx = m_pe.group(1) or ""
+                rep = f'#rumus-teks[{pm_pfx}#text(style: "italic")[{teks_aman}]{pe_sfx}]'
+                body = body[:awal_baris] + rep + body[akhir_baris:]
+                continue
+        # Kasus C: rumus inline / di dalam sel tabel
+        body = body[:start] + f'#text(style: "italic")[{teks_aman}]' + body[end:]
+    return body
 
 
 RE_PANEL = re.compile(r"\(?([a-hA-H]|[ivx]{1,3})\)\.?")
@@ -1070,27 +1509,26 @@ def _tabel_rumus(blk):
     if ket_cap:
         return None
     baris = list(c[3][1]) + [r for bd in c[4] for r in list(bd[2]) + list(bd[3])] + list(c[5][1])
-    if not (1 <= len(baris) <= 6):
+    if not (1 <= len(baris) <= 20):
         return None
 
-    def _buka_hiasan(inl):
-        cur = list(inl or [])
-        while len(cur) == 1 and cur[0].get("t") in ("Strong", "Emph", "Span"):
-            inner = cur[0]["c"][1] if cur[0].get("t") == "Span" else cur[0]["c"]
-            cur = list(inner)
-        return cur
+    def _teks_sel(inl):
+        return re.sub(r"[\s\u00a0\u200b\ufeff]+", " ", stringify(inl)).strip()
 
     def _sel_rumus(inl):
         rb = rumus_bernomor(inl)
         if rb:
             return rb[0], rb[1]
-        isi = [x for x in _buka_hiasan(inl)
+        isi = [x for x in _ratakan_inl_rumus(inl)
                if x.get("t") not in ("Space", "SoftBreak", "LineBreak")
-               and not (x.get("t") == "Str" and (not x["c"].strip() or x["c"].strip() in (",", ".", ";")))]
+               and not (x.get("t") == "Str" and (
+                   not re.sub(r"[\s\u00a0\u200b\ufeff]+", "", x["c"])
+                   or x["c"].strip() in (",", ".", ";")))]
         math_nodes = [x for x in isi if x.get("t") == "Math"]
         if len(math_nodes) == 1 and len(isi) == 1:
             tex = re.sub(r"(?:\\[ ,;:!]|\\q?quad|~|\s)+$", "", math_nodes[0]["c"][1])
-            return tex, None
+            if tex.strip():
+                return tex, None
         return None
 
     hasil = []
@@ -1099,16 +1537,16 @@ def _tabel_rumus(blk):
         if not (1 <= len(cells) <= 3):
             return None
         non_kosong = []
-        for cell in cells:
+        for idx_col, cell in enumerate(cells):
             blks = cell[4]
             if any(not isinstance(b, dict) or b.get("t") not in ("Para", "Plain") for b in blks):
                 return None
             inl_sel = [x for b in blks for x in (inlines_of(b) or []) if isinstance(x, dict)]
-            if stringify(inl_sel).strip() or any(x.get("t") == "Math" for x in inl_sel):
-                non_kosong.append(inl_sel)
+            if _teks_sel(inl_sel) or any(x.get("t") == "Math" for x in _ratakan_inl_rumus(inl_sel)):
+                non_kosong.append((idx_col, inl_sel))
         if len(non_kosong) == 1:
-            sel_inl = non_kosong[0]
-            if not any(x.get("t") == "Math" for x in _buka_hiasan(sel_inl)):
+            _, sel_inl = non_kosong[0]
+            if not any(x.get("t") == "Math" for x in _ratakan_inl_rumus(sel_inl)):
                 return None
             res = _sel_rumus(sel_inl)
             if not res:
@@ -1116,19 +1554,21 @@ def _tabel_rumus(blk):
             tex, nomor = res
             hasil.append({"jenis": "rumus", "tex": tex, "nomor": nomor, "inl": sel_inl})
         elif len(non_kosong) == 2:
-            a, b_inl = non_kosong
-            ma = RE_NOMOR_RUMUS.match(stringify(a).strip())
-            mb = RE_NOMOR_RUMUS.match(stringify(b_inl).strip())
-            if mb and not ma:
+            (ia, a), (ib, b_inl) = non_kosong
+            polos_b = len(cells) == 3 and ia == 1 and ib == 2
+            polos_a = len(cells) == 3 and ia == 0 and ib == 1
+            na = _ekstrak_nomor_rumus(_teks_sel(a), izinkan_polos=polos_a)
+            nb = _ekstrak_nomor_rumus(_teks_sel(b_inl), izinkan_polos=polos_b)
+            if nb and not na:
                 res = _sel_rumus(a)
                 if not res or res[1] is not None:
                     return None
-                hasil.append({"jenis": "rumus", "tex": res[0], "nomor": mb.group(1), "inl": a})
-            elif ma and not mb:
+                hasil.append({"jenis": "rumus", "tex": res[0], "nomor": nb, "inl": a})
+            elif na and not nb:
                 res = _sel_rumus(b_inl)
                 if not res or res[1] is not None:
                     return None
-                hasil.append({"jenis": "rumus", "tex": res[0], "nomor": ma.group(1), "inl": b_inl})
+                hasil.append({"jenis": "rumus", "tex": res[0], "nomor": na, "inl": b_inl})
             else:
                 return None
         else:
@@ -1944,6 +2384,7 @@ def ubah_isi(blocks, workdir, laporan, di_tempat=False):
                 stat["peta_objek"] += [tuple(o) for o in tunggu if o[2] is not None]
                 tunggu = [o for o in tunggu if o[2] is None]
         stat["peta_objek"] += [tuple(o) for o in tunggu]
+    _sanitasi_math_ast(out)
     return out, stat
 
 
@@ -7532,6 +7973,7 @@ def main():
     # FIX-TAUTAN-DOI: hyperlink rusak dari penulis ("http://doi:10.xxx") -> https://doi.org/10.xxx
     body = re.sub(r'#link\("https?://(?:dx\.)?doi:\s*(10\.[^"]+)"\)', r'#link("https://doi.org/\1")', body)
     body = re.sub(r'(media/[^"\n]+)\.(?:emf|wmf)"', r'\1.png"', body, flags=re.I)
+    body = _validasi_math_typst(body, workdir, laporan)
     # Buang pembungkus #figure bawaan pandoc di sekitar tabel (keterangan diurus template)
     # FIX-TABEL-CAPTION: pandoc dapat menyertakan "caption: [...]" (keterangan Word yang dikenali
     # sebagai keterangan tabel); keterangan sudah diurus build.py, jadi ikut dibuang.
