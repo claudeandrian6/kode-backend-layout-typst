@@ -1244,6 +1244,688 @@ class LayoutFixesTest(unittest.TestCase):
         self.assertIsNotNone(stolen)
         self.assertIsNone(engine.potong_paragraf(stolen, 1, "words for test coverage"))
 
+    def test_editor_blok_ui_text_strips_typst_escapes_for_captions_paragraphs_and_cells(self):
+        import editor_blok
+
+        body = (
+            '#import "/template_jurnal.typ": *\n'
+            '#kolom[\n'
+            r'#pm(1);Indirect effect \(β \= 0.161; t \= 2.508; p \< 0.001; 95% CI \[0.059, 0.305\]) see https:/\/doi.org/10.1234/test with inline math $x_1 + y_2 = z$.#pe(1)'
+            '\n\n'
+            r'#gambar("/media/fig.png", lebar-word: 300pt, di-tempat: true, keputusan: "tempat", nomor: 1, label: [Figure 1.], isi: [Overview of scores \(LK 4.1; m \= 90.00\) and \[0.10, 0.20\]])'
+            '\n'
+            r'#tabel(jumlah-kolom: 2, penuh: true, kepala: 1, di-tempat: true, keputusan: "tempat", nomor: 6, label: [Table 6.], isi: [Comparison of scores \(LK 4.1; m \= 90.00, SD \= 5.48) across groups \(n \= 55)])['
+            '\n'
+            '#table(\n'
+            '  columns: (120pt, 120pt),\n'
+            '  table.header(table.cell()[#strong[Variable];], table.cell()[#strong[A];;]),\n'
+            r'  table.cell()[Supported\*], table.cell()[m \= 90.00],'
+            '\n)\n]\n]\n'
+        )
+        parsed = editor_blok.parse_body(body)
+        blocks = editor_blok.blok_dari_parse(parsed)
+
+        p1 = next(b for b in blocks if b["jenis"] == "paragraph")
+        self.assertEqual(
+            p1["text"],
+            "Indirect effect (β = 0.161; t = 2.508; p < 0.001; 95% CI [0.059, 0.305]) "
+            "see https://doi.org/10.1234/test with inline math $x_1 + y_2 = z$.",
+        )
+        self.assertNotIn("\\", p1["text"])
+
+        fig = next(b for b in blocks if b["jenis"] == "figure")
+        self.assertEqual(fig["text"], "Figure 1. Overview of scores (LK 4.1; m = 90.00) and [0.10, 0.20]")
+        self.assertEqual(fig["style"]["caption"], fig["text"])
+
+        tbl = next(b for b in blocks if b["jenis"] == "table")
+        expected_cap = "Table 6. Comparison of scores (LK 4.1; m = 90.00, SD = 5.48) across groups (n = 55)"
+        self.assertEqual(tbl["text"], expected_cap)
+        self.assertEqual(tbl["style"]["caption"], expected_cap)
+        self.assertNotIn("\\", tbl["text"])
+        self.assertEqual([c["text"] for c in tbl["cells"]], ["*Variable*", "*A*;", "Supported*", "m = 90.00"])
+
+    def test_editor_blok_roundtrip_edit_compiles_and_matches_pdf_exactly(self):
+        import editor_blok
+
+        with tempfile.TemporaryDirectory(dir=BASE, prefix="test-ui-esc-") as td:
+            td_p = Path(td)
+            body_init = (
+                '#import "/template_jurnal.typ": *\n'
+                '#kolom[\n'
+                r'#pm(1);Direct effects were tested \(β \= 0.161; 95% CI \[0.059, 0.305\]).#pe(1)'
+                '\n\n'
+                r'#pm(2);Second paragraph.#pe(2)'
+                '\n\n'
+                ']\n'
+                r'#tabel(jumlah-kolom: 2, penuh: true, kepala: 1, di-tempat: true, keputusan: "tempat", nomor: 6, label: [Table 6.], isi: [Comparison of scores \(LK 4.1; m \= 90.00, SD \= 5.48) across groups \(n \= 55)])['
+                '\n'
+                '#table(\n'
+                '  columns: (120pt, 120pt),\n'
+                '  table.header(table.cell()[#strong[Group];], table.cell()[#strong[Mean];]),\n'
+                r'  table.cell()[LK 4.1], table.cell()[m \= 90.00],'
+                '\n)\n]\n'
+            )
+            parsed = editor_blok.parse_body(body_init)
+            dok = {"blocks": editor_blok.blok_dari_parse(parsed), "dihapus_pm": [], "dihapus_objek": []}
+
+            # Untouched caption preserves original Typst source verbatim when only style changes
+            tbl = next(b for b in dok["blocks"] if b["jenis"] == "table")
+            editor_blok._terapkan_edit_memori(tbl, {"style": {"frozen": False}})
+            rendered_untouched = editor_blok.render_body(body_init, dok)
+            self.assertIn(r'isi: [Comparison of scores \(LK 4.1; m \= 90.00, SD \= 5.48) across groups \(n \= 55)]', rendered_untouched)
+
+            # Edit paragraph, table caption, and table cell with characters that require Typst escaping
+            p1 = next(b for b in dok["blocks"] if b["src"].get("pm") == 1)
+            p2 = next(b for b in dok["blocks"] if b["src"].get("pm") == 2)
+            editor_blok._terapkan_edit_memori(p1, {"text": "Direct effects (β = 0.162; 95% CI [0.06, 0.31]) at https://example.org/a."})
+            editor_blok._terapkan_edit_memori(p2, {"text": "- Item with leading hyphen and {braces}"})
+            editor_blok._terapkan_edit_memori(tbl, {"caption": "Table 6. Comparison of scores (LK 4.1; m = 95.00, a // b) across groups (n = 60)"})
+            editor_blok._terapkan_edit_memori(tbl, {"cells": [{"index": 3, "text": "m = 95.00 (updated)"}]})
+
+            rendered = editor_blok.render_body(body_init, dok)
+            body_typ = td_p / "body.typ"
+            meta_json = td_p / "meta.json"
+            main_typ = td_p / "main.typ"
+            pdf_out = td_p / "out.pdf"
+            body_typ.write_text(rendered, encoding="utf-8")
+            meta_json.write_text(
+                json.dumps({
+                    "judul": "UI Escape Roundtrip Test",
+                    "penulis": [{"nama": "Author One", "afiliasi": "1", "korespondensi": True}],
+                    "afiliasi": ["Inst"],
+                    "email": "a@example.com",
+                    "riwayat": {},
+                    "abstrak": "Abstract text.",
+                    "kata_kunci": ["a", "b"],
+                    "sitasi_penulis": "Author, A.",
+                    "judul_kalimat": "Ui escape roundtrip test",
+                    "header_ganjil": "Author",
+                    "terbitan": {"volume": "5", "nomor": "4", "edisi": "December", "tahun": "2026", "halaman_awal": 1},
+                }),
+                encoding="utf-8",
+            )
+            rel_td = td_p.relative_to(BASE).as_posix()
+            main_typ.write_text(
+                '#import "/template_jurnal.typ": *\n'
+                '#let cfg = json("/jurnal/bsscd/config.json")\n'
+                f'#let meta = json("/{rel_td}/meta.json")\n'
+                '#show: artikel.with(cfg, meta)\n'
+                f'#include "/{rel_td}/body.typ"\n',
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [engine.TYPST, "compile", "--root", str(BASE), "--font-path", str(BASE / "fonts"), str(main_typ), str(pdf_out)],
+                check=True,
+                capture_output=True,
+            )
+
+            with fitz.open(str(pdf_out)) as doc:
+                pdf_text = " ".join(" ".join(pg.get_text().split()) for pg in doc)
+
+            blocks_after = editor_blok.blok_dari_parse(editor_blok.parse_body(rendered))
+            ui_p1 = next(b for b in blocks_after if b["src"].get("pm") == 1)["text"]
+            ui_p2 = next(b for b in blocks_after if b["src"].get("pm") == 2)["text"]
+            ui_tbl = next(b for b in blocks_after if b["jenis"] == "table")
+            self.assertEqual(ui_p1, "Direct effects (β = 0.162; 95% CI [0.06, 0.31]) at https://example.org/a.")
+            self.assertEqual(ui_p2, "- Item with leading hyphen and {braces}")
+            self.assertEqual(ui_tbl["text"], "Table 6. Comparison of scores (LK 4.1; m = 95.00, a // b) across groups (n = 60)")
+            self.assertEqual(ui_tbl["cells"][3]["text"], "m = 95.00 (updated)")
+            self.assertIn(ui_p1, pdf_text)
+            self.assertIn(ui_p2, pdf_text)
+            self.assertIn(ui_tbl["text"], pdf_text)
+            self.assertIn("m = 95.00 (updated)", pdf_text)
+
+    def test_muat_dokumen_refreshes_stale_cached_escaped_ui_text(self):
+        import editor_blok
+
+        with tempfile.TemporaryDirectory(dir=BASE, prefix="test-ui-cache-") as td:
+            td_p = Path(td)
+            body = (
+                '#import "/template_jurnal.typ": *\n'
+                '#kolom[\n'
+                r'#pm(1);Statistik \(n \= 55) di sini.#pe(1)'
+                '\n\n'
+                r'#tabel(jumlah-kolom: 2, penuh: true, kepala: 1, di-tempat: true, keputusan: "tempat", nomor: 6, label: [Table 6.], isi: [Comparison \(LK 4.1; m \= 90.00)])['
+                '\n'
+                '#table(\n'
+                '  columns: (120pt, 120pt),\n'
+                '  table.header(table.cell()[#strong[Var];], table.cell()[#strong[Val];]),\n'
+                r'  table.cell()[A], table.cell()[n \= 55],'
+                '\n)\n]\n]\n'
+            )
+            (td_p / "body.typ").write_text(body, encoding="utf-8")
+            (td_p / "meta.json").write_text(json.dumps({"judul": "Cache Refresh Test"}), encoding="utf-8")
+            # Pre-populate dokumen.json with legacy escaped UI text (no ui_text_versi) and custom style
+            parsed = editor_blok.parse_body(body)
+            dok_stale = {
+                "versi": 3,
+                "artikel": td_p.name,
+                "dibuat": "2026-01-01 00:00:00",
+                "body_hash": editor_blok.hash_teks(body),
+                "blocks": editor_blok._blok_meta({"judul": "Cache Refresh Test"}) + [
+                    {
+                        "id": "p-001", "jenis": "paragraph", "tipe": "paragraph", "judul": "Paragraf",
+                        "text": r"Statistik \(n \= 55) di sini.",
+                        "content": parsed[0]["content"],
+                        "style": editor_blok.normal_gaya("paragraph", {"frozen": True, "freeze_x": 12.0}),
+                        "src": {"kind": "text", "pm": 1, "form": "paragraph", "prefix": ""},
+                    },
+                    {
+                        "id": "tbl-001", "jenis": "table", "tipe": "table", "judul": "Tabel", "nomor": 6,
+                        "text": r"Table 6. Comparison \(LK 4.1; m \= 90.00)",
+                        "caption_raw": parsed[1]["caption_raw"],
+                        "label_raw": parsed[1]["label_raw"],
+                        "table_body": parsed[1]["table_body"],
+                        "style": editor_blok.normal_gaya("table", {
+                            "caption": r"Table 6. Comparison \(LK 4.1; m \= 90.00)",
+                            "font_size": 9.5,
+                        }),
+                        "cells": [
+                            {"r": 0, "c": 0, "text": "*Var*;", "header": True, "span_r": 1, "span_c": 1},
+                            {"r": 0, "c": 1, "text": "*Val*;", "header": True, "span_r": 1, "span_c": 1},
+                            {"r": 1, "c": 0, "text": "A", "header": False, "span_r": 1, "span_c": 1},
+                            {"r": 1, "c": 1, "text": r"n \= 55", "header": False, "span_r": 1, "span_c": 1},
+                        ],
+                        "src": {"kind": "object", "object": "tabel", "nomor": 6, "fungsi": "tabel",
+                                "args": parsed[1]["panggil"]["args"]},
+                    },
+                ],
+            }
+            editor_blok.tulis_json(str(td_p / "dokumen.json"), dok_stale)
+
+            loaded = editor_blok.muat_dokumen(str(td_p))
+            self.assertEqual(loaded["ui_text_versi"], editor_blok.UI_TEXT_VERSI)
+            p1 = next(b for b in loaded["blocks"] if b["id"] == "p-001")
+            tbl = next(b for b in loaded["blocks"] if b["id"] == "tbl-001")
+            self.assertEqual(p1["text"], "Statistik (n = 55) di sini.")
+            self.assertTrue(p1["style"]["frozen"])
+            self.assertAlmostEqual(p1["style"]["freeze_x"], 12.0)
+            self.assertEqual(tbl["text"], "Table 6. Comparison (LK 4.1; m = 90.00)")
+            self.assertEqual(tbl["style"]["caption"], "Table 6. Comparison (LK 4.1; m = 90.00)")
+            self.assertAlmostEqual(tbl["style"]["font_size"], 9.5)
+            self.assertEqual([c["text"] for c in tbl["cells"]], ["*Var*", "*Val*", "A", "n = 55"])
+
+    def test_render_chart_docx_isolates_chart_from_caption_and_anchored_narrative(self):
+        import zipfile
+
+        chart_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"'
+            ' xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"/>'
+        )
+        doc_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+            ' xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"'
+            ' xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<w:body>'
+            '<w:p><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0">'
+            '<wp:extent cx="5400675" cy="3150235"/><wp:docPr id="1" name="Chart 1"/>'
+            '<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+            '<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+            '<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="rId1"/>'
+            '</a:graphicData></a:graphic></wp:inline></w:drawing></w:r>'
+            '<w:r><w:t>Figure 3. Average Decryption Time</w:t></w:r></w:p>'
+            '<w:p><w:r><w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0">'
+            '<wp:positionH relativeFrom="margin"><wp:align>left</wp:align></wp:positionH>'
+            '<wp:positionV relativeFrom="paragraph"><wp:posOffset>2092960</wp:posOffset></wp:positionV>'
+            '<wp:extent cx="5389245" cy="2778125"/><wp:wrapTopAndBottom/>'
+            '<wp:docPr id="2" name="Chart 2"/>'
+            '<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+            '<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+            '<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="rId1"/>'
+            '</a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>'
+            '<w:r><w:t>Figure 6 shows the interaction between key length and file size.</w:t></w:r></w:p>'
+            '<w:sectPr/>'
+            '</w:body></w:document>'
+        )
+        rels_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="charts/chart1.xml"/>'
+            '</Relationships>'
+        )
+        ctypes_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '</Types>'
+        )
+        with tempfile.TemporaryDirectory(dir=BASE, prefix="test-chart-iso-") as td:
+            src_docx = Path(td) / "in.docx"
+            with zipfile.ZipFile(src_docx, "w") as z:
+                z.writestr("word/document.xml", doc_xml)
+                z.writestr("word/_rels/document.xml.rels", rels_xml)
+                z.writestr("word/charts/chart1.xml", chart_xml)
+                z.writestr("[Content_Types].xml", ctypes_xml)
+
+            def fake_soffice(mini_path, outdir):
+                pdf_out = Path(mini_path).with_suffix(".pdf")
+                with fitz.open() as d:
+                    pg = d.new_page(width=595, height=842)
+                    pg.draw_rect(fitz.Rect(85, 85, 485, 325), color=(0, 0, 0), fill=(0.95, 0.95, 0.95))
+                    pg.insert_text((100, 120), "Axis Label", fontsize=11)
+                    d.save(str(pdf_out))
+                return 0, "", ""
+
+            lap = {"masalah": [], "peringatan": []}
+            with mock.patch.object(engine, "jalankan_soffice", side_effect=fake_soffice):
+                out_docx, n = engine.render_chart_docx(str(src_docx), td, lap, font_chart="Times New Roman")
+            self.assertEqual(n, 2)
+            with zipfile.ZipFile(Path(td) / "_chart" / "chart1.docx") as z1:
+                c1_doc = z1.read("word/document.xml").decode("utf-8")
+                self.assertNotIn("Figure 3. Average Decryption Time", c1_doc)
+                self.assertIn("<wp:inline", c1_doc)
+            with zipfile.ZipFile(Path(td) / "_chart" / "chart2.docx") as z2:
+                c2_doc = z2.read("word/document.xml").decode("utf-8")
+                self.assertNotIn("Figure 6 shows the interaction", c2_doc)
+                self.assertNotIn("<wp:anchor", c2_doc)
+            with zipfile.ZipFile(out_docx) as zout:
+                out_doc = zout.read("word/document.xml").decode("utf-8")
+                idx_narr = out_doc.find("Figure 6 shows the interaction")
+                idx_img2 = out_doc.find("chart_render_2.png")
+                self.assertGreater(idx_img2, idx_narr)
+                self.assertIn("<wp:inline", out_doc[idx_narr:])
+
+    def test_bullet_list_ai_statement_recognized_as_bagian_heading(self):
+        blocks = [
+            {
+                "t": "BulletList",
+                "c": [[{
+                    "t": "Para",
+                    "c": [{"t": "Strong", "c": [{"t": "Str", "c": "STATEMENT ON THE USE OF GENERATIVE AI IN THE WRITING PROCESS"}]}],
+                }]],
+            },
+            {
+                "t": "BulletList",
+                "c": [[{
+                    "t": "Para",
+                    "c": [{"t": "Str", "c": "Regular"}, {"t": "Space"}, {"t": "Str", "c": "bullet"}, {"t": "Space"}, {"t": "Str", "c": "item."}],
+                }]],
+            },
+        ]
+        lap = {"masalah": [], "peringatan": []}
+        with tempfile.TemporaryDirectory(dir=BASE, prefix="test-ai-hdg-") as td:
+            out_blks, stat = engine.ubah_isi(blocks, td, lap, di_tempat=True)
+        self.assertIn("STATEMENT ON THE USE OF GENERATIVE AI IN THE WRITING PROCESS", stat["bagian"])
+        headers = [b for b in out_blks if b.get("t") == "Header"]
+        self.assertEqual(len(headers), 1)
+        self.assertIn("STATEMENT ON THE USE OF GENERATIVE AI", engine.stringify(headers[0]["c"][2]))
+        plains = [engine.stringify(b["c"]) for b in out_blks if b.get("t") == "Plain"]
+        self.assertTrue(any("#butir" in p and "Regular bullet item." in p for p in plains), plains)
+
+    def test_equation_layout_table_converted_to_rumus_and_preserves_garis_tabel(self):
+        def make_table(rows_cells):
+            return {
+                "t": "Table",
+                "c": [
+                    ["", [], []],
+                    [None, []],
+                    [[{"t": "AlignDefault"}, {"t": "ColWidthDefault"}] for _ in rows_cells[0]],
+                    [["", [], []], [
+                        [["", [], []], [
+                            [["", [], []], {"t": "AlignDefault"}, 1, 1, [{"t": "Plain", "c": cell_inl}]]
+                            for cell_inl in row
+                        ]]
+                        for row in rows_cells
+                    ]],
+                    [[["", [], []], 0, [], []]],
+                    [["", [], []], []],
+                ],
+            }
+
+        tbl_real0 = make_table([[[{"t": "Str", "c": "ColA"}], [{"t": "Str", "c": "ColB"}]]])
+        tbl_eq1 = make_table([[
+            [{"t": "Math", "c": [{"t": "DisplayMath"}, r"\left\lbrack T = T_{end} - T_{start} \right\rbrack"]}],
+            [{"t": "Str", "c": "(1)"}],
+        ]])
+        tbl_eq2 = make_table([[
+            [],
+            [{"t": "Math", "c": [{"t": "DisplayMath"}, r"Throughput = \frac{S}{T}"]}],
+            [{"t": "Str", "c": "(2)"}],
+        ]])
+        tbl_real1 = make_table([[[{"t": "Str", "c": "Metric"}], [{"t": "Str", "c": "Value"}]]])
+
+        lap = {"masalah": [], "peringatan": []}
+        old_garis = list(engine.GARIS_TABEL)
+        engine.GARIS_TABEL[:] = [True, False, False, False]
+        try:
+            with tempfile.TemporaryDirectory(dir=BASE, prefix="test-eq-tbl-") as td:
+                out_blks, stat = engine.ubah_isi([tbl_real0, tbl_eq1, tbl_eq2, tbl_real1], td, lap, di_tempat=True)
+        finally:
+            engine.GARIS_TABEL[:] = old_garis
+
+        self.assertEqual(stat["tabel"], 2)
+        self.assertEqual(stat["tabel_pandoc"], 2)
+        rendered = "".join(engine.stringify(b) for b in out_blks)
+        self.assertIn('#rumus-nomor("(1)")', rendered)
+        self.assertIn('#rumus-nomor("(2)")', rendered)
+        # Second real table corresponds to GARIS_TABEL[3] == False -> garis-baris: false
+        tabel_calls = [engine.stringify(b) for b in out_blks if b.get("t") == "Plain" and "#tabel(" in engine.stringify(b)]
+        self.assertEqual(len(tabel_calls), 2)
+        self.assertNotIn("garis-baris: false", tabel_calls[0])
+        self.assertIn("garis-baris: false", tabel_calls[1])
+
+    def test_equation_continuation_where_has_no_indent_and_baca_indent_word_handles_omml(self):
+        import zipfile
+
+        doc_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+            ' xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">'
+            '<w:body>'
+            '<w:p><w:r><w:t>where (</w:t></w:r><m:oMath><m:r><m:t>T</m:t></m:r></m:oMath>'
+            '<w:r><w:t>) represents the processing time.</w:t></w:r></w:p>'
+            '</w:body></w:document>'
+        )
+        styles_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            '<w:style w:type="paragraph" w:styleId="Normal"/>'
+            '</w:styles>'
+        )
+        with tempfile.TemporaryDirectory(dir=BASE, prefix="test-omml-ind-") as td:
+            docx_p = Path(td) / "ind.docx"
+            with zipfile.ZipFile(docx_p, "w") as z:
+                z.writestr("word/document.xml", doc_xml)
+                z.writestr("word/styles.xml", styles_xml)
+            ind_set = engine.baca_indent_word(str(docx_p))
+            self.assertIn(engine.kunci_paragraf("where (T) represents the processing time."), ind_set)
+            self.assertIn(engine.kunci_paragraf("where () represents the processing time."), ind_set)
+
+            blocks = [
+                {"t": "Para", "c": [
+                    {"t": "Math", "c": [{"t": "DisplayMath"}, "T = a - b"]},
+                    {"t": "Space"},
+                    {"t": "Str", "c": "(1)"},
+                ]},
+                {"t": "Para", "c": [
+                    {"t": "Str", "c": "where"}, {"t": "Space"}, {"t": "Str", "c": "("},
+                    {"t": "Math", "c": [{"t": "InlineMath"}, "T"]},
+                    {"t": "Str", "c": ")"}, {"t": "Space"}, {"t": "Str", "c": "is"}, {"t": "Space"}, {"t": "Str", "c": "time."},
+                ]},
+                {"t": "Para", "c": [
+                    {"t": "Str", "c": "New"}, {"t": "Space"}, {"t": "Str", "c": "indented"}, {"t": "Space"}, {"t": "Str", "c": "paragraph."},
+                ]},
+            ]
+            old_ind = set(engine.TANPA_INDENT)
+            engine.TANPA_INDENT.clear()
+            try:
+                out_blks, _ = engine.ubah_isi(blocks, td, {"masalah": [], "peringatan": []}, di_tempat=True)
+            finally:
+                engine.TANPA_INDENT.clear()
+                engine.TANPA_INDENT.update(old_ind)
+            paras = [engine.stringify(b["c"]) for b in out_blks if b.get("t") == "Para"]
+            self.assertTrue(any("#h(-25pt)where" in p for p in paras), paras)
+            self.assertFalse(any("#h(-25pt)New" in p for p in paras), paras)
+
+    def test_sisipkan_kaki_naik_skips_midpage_full_object_and_rejects_footer_overflow(self):
+        teks = (
+            '#import "/template_jurnal.typ": *\n'
+            '#gambar("a.png", penuh: true, di-tempat: true, keputusan: "tempat", nomor: 1)\n'
+        )
+        u = {
+            "halaman": 4,
+            "kolom": [
+                {"hal": 1, "kol": 0, "kurang": 22.0, "akhir_baseline": 738.2, "kosong": False, "penuh_objek": False},
+                {"hal": 1, "kol": 1, "kurang": 22.0, "akhir_baseline": 738.2, "kosong": False, "penuh_objek": False},
+                {"hal": 2, "kol": 0, "kurang": 22.0, "akhir_baseline": 738.2, "kosong": False, "penuh_objek": False},
+                {"hal": 2, "kol": 1, "kurang": 22.0, "akhir_baseline": 738.2, "kosong": False, "penuh_objek": False},
+                {"hal": 3, "kol": 0, "kurang": 0.0, "akhir_baseline": 760.2, "kosong": False, "penuh_objek": False},
+                {"hal": 3, "kol": 1, "kurang": 0.0, "akhir_baseline": 760.2, "kosong": False, "penuh_objek": False},
+            ],
+        }
+        pos = {"objek-info-1": ((1, 200.0), 1, 76.535, 194.0)}
+        _, daftar = engine.sisipkan_kaki_naik(teks, u, pos=pos)
+        self.assertEqual(daftar, [2])
+
+    def test_teks_tumpuk_objek_detects_text_overlapping_image_and_object(self):
+        with tempfile.TemporaryDirectory(dir=BASE, prefix="test-overlap-") as td:
+            pdf_bad = Path(td) / "overlap.pdf"
+            with fitz.open() as doc:
+                pg = doc.new_page(width=595.27, height=841.89)
+                pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 200, 150), False)
+                pix.set_rect(pix.irect, (200, 200, 200))
+                pg.insert_image(fitz.Rect(76.535, 200.0, 518.735, 400.0), pixmap=pix)
+                pg.insert_text((76.535, 230.0), "Text crashing through image boundary", fontsize=11)
+                doc.save(str(pdf_bad))
+            pos_bad = {
+                "pm-1": (1, 1, 76.535, 230.0),
+                "objek-info-1": ((1, 200.0), 1, 76.535, 200.0),
+                "objek-akhir-1": ("akhir", 1, 76.535, 400.0),
+            }
+            teks_bad = '#gambar("fig.png", penuh: true, nomor: 1)'
+            res_bad = engine.teks_tumpuk_objek(str(pdf_bad), pos_bad, teks_bad)
+            self.assertTrue(any("menabrak gambar" in m for m in res_bad), res_bad)
+            self.assertTrue(any("menabrak objek 1" in m for m in res_bad), res_bad)
+
+            pdf_ok = Path(td) / "clean.pdf"
+            with fitz.open() as doc:
+                pg = doc.new_page(width=595.27, height=841.89)
+                pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 200, 150), False)
+                pix.set_rect(pix.irect, (200, 200, 200))
+                pg.insert_image(fitz.Rect(76.535, 200.0, 518.735, 400.0), pixmap=pix)
+                pg.insert_text((76.535, 160.0), "Clean text well above image", fontsize=11)
+                pg.insert_text((76.535, 430.0), "Clean caption below image", fontsize=11)
+                doc.save(str(pdf_ok))
+            pos_ok = {
+                "pm-1": (1, 1, 76.535, 150.0),
+                "objek-info-1": ((1, 200.0), 1, 76.535, 200.0),
+                "objek-akhir-1": ("akhir", 1, 76.535, 400.0),
+            }
+            self.assertEqual(engine.teks_tumpuk_objek(str(pdf_ok), pos_ok, teks_bad), [])
+
+    def test_halaman_akhir_tipis_detects_sparse_last_page_and_marks_last_page_buruk(self):
+        with tempfile.TemporaryDirectory(dir=BASE, prefix="test-akhir-tipis-") as td:
+            pdf1 = Path(td) / "one_page.pdf"
+            _make_pdf_lines(str(pdf1), [([(76.535, 111.2 + 11.0 * i, f"Line {i}") for i in range(4)], [])])
+            self.assertIsNone(engine.halaman_akhir_tipis(str(pdf1)))
+
+            pdf_sparse = Path(td) / "sparse_last.pdf"
+            p1_lines = [(76.535, 122.2 + 11.0 * i, f"Page 1 line {i}") for i in range(30)]
+            p2_lines = [(76.535, 122.2 + 11.0 * i, f"Page 2 line {i}") for i in range(5)]
+            _make_pdf_lines(str(pdf_sparse), [(p1_lines, []), (p2_lines, [])])
+            self.assertEqual(engine.halaman_akhir_tipis(str(pdf_sparse)), 5)
+
+            pdf_full = Path(td) / "full_last.pdf"
+            p2_lines_full = [(76.535, 122.2 + 11.0 * i, f"Page 2 line {i}") for i in range(14)]
+            _make_pdf_lines(str(pdf_full), [(p1_lines, []), (p2_lines_full, [])])
+            self.assertIsNone(engine.halaman_akhir_tipis(str(pdf_full)))
+
+            img_p = Path(td) / "img.png"
+            pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 200, 100), False)
+            pix.save(str(img_p))
+            body = (
+                f'#gambar("{img_p.name}", penuh: true, di-tempat: true, keputusan: "@K1@", nomor: 1, label: [Figure 1.], isi: [Cap])\n'
+            )
+            kp = {1: {"jenis": "tunda", "target": 10}}
+            pos = {"objek-info-1": ((1, 100.0), 1, 76.535, 102.4)}
+            u = {
+                "halaman": 3,
+                "kolom": [
+                    {"hal": 1, "kol": 0, "kurang": 0.0, "akhir_baseline": 760.2, "kosong": False},
+                    {"hal": 1, "kol": 1, "kurang": 0.0, "akhir_baseline": 760.2, "kosong": False},
+                    {"hal": 2, "kol": 0, "kurang": 0.0, "akhir_baseline": 760.2, "kosong": False},
+                    {"hal": 2, "kol": 1, "kurang": 0.0, "akhir_baseline": 760.2, "kosong": False},
+                    {"hal": 3, "kol": 0, "kurang": 700.0, "akhir_baseline": 133.2, "kosong": False, "akhir_seimbang": True},
+                    {"hal": 3, "kol": 1, "kurang": 711.0, "akhir_baseline": 122.2, "kosong": False, "akhir_seimbang": True},
+                ],
+                "tunggal": [],
+                "grid": [],
+                "masalah": ["Halaman terakhir hanya berisi 5 baris"],
+            }
+            old_base = engine.BASE
+            engine.BASE = td
+            try:
+                cands = list(engine.calon_objek_ketat(body, kp, pos, u))
+            finally:
+                engine.BASE = old_base
+            self.assertTrue(any(c[1].get("skala") != 1.0 for c in cands), cands)
+
+    def test_pilih_kandidat_pita_moves_promotes_top_and_bottom_ribbon_figures(self):
+        body_dasar = (
+            '#import "/template_jurnal.typ": *\n'
+            "#kolom[\n#pm(1);Text before figure one.#pe(1)\n]\n"
+            '#gambar("fig1.png", lebar-word: 425.2pt, penuh: true, di-tempat: true, keputusan: "@K1@", label: [Figure 1.], isi: [Cap 1])\n'
+            "#kolom[\n#pm(2);Middle text.#pe(2)\n]\n"
+            '#gambar("fig2.png", lebar-word: 425.2pt, penuh: true, di-tempat: true, keputusan: "@K2@", label: [Figure 2.], isi: [Cap 2])\n'
+            "#kolom[\n#pm(3);Ending text.#pe(3)\n]\n"
+        )
+        kp_init = {1: {"jenis": "tempat"}, 2: {"jenis": "tempat"}}
+        pos_mock = {
+            "pm-1": (1, 1, 76.535, 102.4),
+            "pm-2": (2, 1, 76.535, 102.4),
+            "pm-3": (3, 1, 76.535, 102.4),
+            "objek-info-1": ((1, 200.0), 1, 76.535, 140.0),
+            "objek-info-2": ((1, 200.0), 2, 76.535, 480.0),
+        }
+
+        def fake_nilai(teks, body_path, workdir, penuh_obj, skala):
+            Path(body_path).write_text(teks, encoding="utf-8")
+            Path(workdir, "_skala.pdf").write_bytes(b"")
+            k1_atas = 'keputusan: "atas", nomor: 1' in teks
+            k2_bawah = 'keputusan: "bawah", nomor: 2' in teks
+            masalah = []
+            if not k1_atas:
+                masalah.append("Pita teks 2 baris hlm fisik 1")
+            if not k2_bawah:
+                masalah.append("Pita teks 2 baris hlm fisik 2")
+            u = {
+                "halaman": 2,
+                "kolom": [
+                    {"hal": 1, "kol": 0, "kurang": 0.0, "akhir_baseline": 760.2, "kosong": False},
+                    {"hal": 1, "kol": 1, "kurang": 0.0, "akhir_baseline": 760.2, "kosong": False},
+                    {"hal": 2, "kol": 0, "kurang": 0.0, "akhir_baseline": 760.2, "kosong": False},
+                    {"hal": 2, "kol": 1, "kurang": 0.0, "akhir_baseline": 760.2, "kosong": False},
+                ],
+                "tunggal": [],
+                "grid": [],
+                "masalah": masalah,
+                "lulus": not masalah,
+            }
+            return 0, {"ketat": u, "teks": teks}, pos_mock
+
+        def fake_pita(pdf, pos, penuh, teks=""):
+            t_cur = teks or Path(pdf).with_name("body.typ").read_text(encoding="utf-8")
+            out = []
+            if 'keputusan: "tempat", nomor: 1' in t_cur:
+                out.append({"hal": 1, "letak": "atas", "baris": 2, "atas": None, "bawah": 1, "batas_min": 5})
+            if 'keputusan: "tempat", nomor: 2' in t_cur:
+                out.append({"hal": 2, "letak": "bawah", "baris": 2, "atas": 2, "bawah": None, "batas_min": 5})
+            return out
+
+        stat = {"label": ["Figure 1.", "Figure 2."], "peta_objek": [(1, 1, 2), (2, 2, 3)], "bagian": []}
+        with tempfile.TemporaryDirectory(dir=BASE, prefix="test-pita-moves-") as td:
+            (Path(td) / "main.typ").write_text('#show: artikel.with(cfg, meta, header-grid: 0pt)\n', encoding="utf-8")
+            with mock.patch.object(engine, "nilai_tata_letak", side_effect=fake_nilai), \
+                 mock.patch.object(engine, "pita_kecil", side_effect=fake_pita), \
+                 mock.patch.object(engine, "qa_tata_letak", side_effect=lambda *a, **k: ([], [], [])), \
+                 mock.patch.object(engine, "spesifikasi_potong_layout", return_value=[]), \
+                 mock.patch.object(engine, "cari_tarik_kata", return_value=[]), \
+                 mock.patch.object(engine, "calon_objek_ketat", return_value=[]), \
+                 mock.patch.dict(engine.os.environ, {"ALIGN_MAX_EVAL": "12"}):
+                kp_res = engine.pilih_kandidat(
+                    body_dasar, str(Path(td) / "body.typ"), td, kp_init, [], {}, [], stat
+                )
+        self.assertEqual(kp_res[1]["jenis"], "atas")
+        self.assertEqual(kp_res[2]["jenis"], "bawah")
+        self.assertTrue(stat["alignment_pencarian"]["lulus"], stat["alignment_pencarian"])
+
+    def test_pilih_kandidat_beam_diversity_expands_fewer_problem_fewer_page_candidate(self):
+        body_dasar = (
+            '#import "/template_jurnal.typ": *\n'
+            "#kolom[\n#pm(1);Body text.#pe(1)\n]\n"
+            '#gambar("fig.png", lebar-word: 425.2pt, penuh: true, di-tempat: true, keputusan: "@K1@", nomor: 1, label: [Figure 1.], isi: [Cap])\n'
+        )
+        # Seed 4 initial candidates: 3 with header/size noises (4 problems each, kiri_buruk=0),
+        # plus 1 candidate with fewer pages & only 2 problems (including 1 kiri_buruk -> high keras score).
+        kp_good = {1: {"jenis": "atas"}}
+        kp_solved = {1: {"jenis": "bawah"}}
+        kandidat = [
+            (0, {1: {"jenis": "tunda", "target": 1}}),
+            (0, {1: {"jenis": "tunda", "target": 2}}),
+            (0, kp_good),
+        ]
+        pos_mock = {"pm-1": (1, 1, 76.535, 102.4), "objek-info-1": ((1, 200.0), 1, 76.535, 102.4)}
+
+        def fake_nilai(teks, body_path, workdir, penuh_obj, skala):
+            Path(body_path).write_text(teks, encoding="utf-8")
+            Path(workdir, "_skala.pdf").write_bytes(b"")
+            if 'keputusan: "bawah"' in teks:
+                u = {
+                    "halaman": 15,
+                    "kolom": [{"hal": 1, "kol": 0, "kurang": 0.0, "akhir_baseline": 760.2, "kosong": False},
+                              {"hal": 1, "kol": 1, "kurang": 0.0, "akhir_baseline": 760.2, "kosong": False}],
+                    "tunggal": [], "grid": [], "masalah": [], "lulus": True,
+                }
+            elif 'keputusan: "atas"' in teks:
+                u = {
+                    "halaman": 15,
+                    "kolom": [{"hal": 1, "kol": 0, "kurang": 44.0, "akhir_baseline": 716.2, "kosong": False},
+                              {"hal": 1, "kol": 1, "kurang": 0.0, "akhir_baseline": 760.2, "kosong": False}],
+                    "tunggal": [], "grid": [],
+                    "masalah": [
+                        "Kolom kiri hlm fisik 1: sisa 44.00 pt (target 0 pt)",
+                        "Kolom kanan lebih panjang dari kolom kiri hlm fisik 1",
+                        "Kolom kiri hlm 487: sisa 44.00 pt (target 0 pt)",
+                    ],
+                    "lulus": False,
+                }
+            else:
+                u = {
+                    "halaman": 16,
+                    "kolom": [{"hal": 1, "kol": 0, "kurang": 0.0, "akhir_baseline": 760.2, "kosong": False},
+                              {"hal": 1, "kol": 1, "kurang": 33.0, "akhir_baseline": 727.2, "kosong": False}],
+                    "tunggal": [], "grid": [],
+                    "masalah": ["Pita teks 1 baris", "Baris tunggal kiri", "Baris tunggal kanan", "Baris tunggal ekstra"],
+                    "lulus": False,
+                }
+            return 0, {"ketat": u, "teks": teks}, pos_mock
+
+        def fake_calon(body, kp, pos, u):
+            if kp[1].get("jenis") == "atas":
+                return [kp_solved]
+            return []
+
+        stat = {"label": ["Figure 1."], "peta_objek": [(1, 1, None)], "bagian": []}
+        with tempfile.TemporaryDirectory(dir=BASE, prefix="test-beam-div-") as td:
+            (Path(td) / "main.typ").write_text('#show: artikel.with(cfg, meta, header-grid: 0pt)\n', encoding="utf-8")
+            with mock.patch.object(engine, "nilai_tata_letak", side_effect=fake_nilai), \
+                 mock.patch.object(engine, "pita_kecil", return_value=[]), \
+                 mock.patch.object(engine, "qa_tata_letak", side_effect=lambda *a, **k: ([], [], [])), \
+                 mock.patch.object(engine, "spesifikasi_potong_layout", return_value=[]), \
+                 mock.patch.object(engine, "cari_tarik_kata", return_value=[]), \
+                 mock.patch.object(engine, "calon_objek_ketat", side_effect=fake_calon), \
+                 mock.patch.dict(engine.os.environ, {"ALIGN_MAX_EVAL": "12", "ALIGN_BEAM": "3"}):
+                kp_res = engine.pilih_kandidat(
+                    body_dasar, str(Path(td) / "body.typ"), td, {1: {"jenis": "tempat"}}, kandidat, {}, [], stat
+                )
+        self.assertEqual(kp_res[1]["jenis"], "bawah")
+        self.assertTrue(stat["alignment_pencarian"]["lulus"], stat["alignment_pencarian"])
+
+    def test_calon_objek_ketat_prioritizes_exact_page_deficit_delta(self):
+        body = (
+            '#kolom[\n#pm(1);Body.#pe(1)\n]\n'
+            '#gambar("media/fig4.png", lebar-word: 425.2pt, penuh: true, di-tempat: true, keputusan: "@K1@", nomor: 1, label: [Figure 4.], isi: [Cap])\n'
+        )
+        kp = {1: {"jenis": "tunda", "target": 62}}
+        pos = {"objek-info-1": ((1, 330.2), 9, 76.535, 102.4)}
+        u = {
+            "halaman": 15,
+            "kolom": [
+                {"hal": 9, "kol": 0, "kurang": 44.0, "kosong": False, "baris_terlihat": 23},
+                {"hal": 9, "kol": 1, "kurang": 0.0, "kosong": False, "baris_terlihat": 26},
+            ],
+            "tunggal": [],
+            "grid": [],
+            "masalah": ["Kolom kiri hlm fisik 9: sisa 44.00 pt (target 0 pt)"],
+        }
+        with mock.patch.object(engine, "ukuran_gambar", return_value=(442.2, 330.176, 330.176, 2400)):
+            cands = list(engine.calon_objek_ketat(body, kp, pos, u))
+        scale_cands = [c[1]["skala"] for c in cands if c[1].get("skala") is not None]
+        self.assertTrue(scale_cands, cands)
+        self.assertLess(scale_cands[0], 0.91, scale_cands)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

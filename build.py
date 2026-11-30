@@ -396,6 +396,9 @@ KATA_BAGIAN = [
     "AUTHOR CONTRIBUTIONS",
     # FIX-JUDUL-DEKLARASI: judul lengkap dari MAIN_HEADERS json_to_scribus.py (cocok persis)
     "DECLARATION OF GENERATIVE AI USAGE IN THE WRITING PROCESS",
+    "STATEMENT ON THE USE OF GENERATIVE AI IN THE WRITING PROCESS",
+    "DECLARATION ON THE USE OF GENERATIVE AI IN THE WRITING PROCESS",
+    "STATEMENT ON GENERATIVE AI",
     "AUTHORS' DECLARATION OF AI USE",
     # FIX-BAGIAN-LUAS: lampiran sesudah REFERENCES, variasi lain, bahasa Melayu (sejalan normalisasi.php)
     "APPENDIX", "APPENDICES", "LAMPIRAN", "ATTACHMENT", "ATTACHMENTS", "SUPPLEMENTARY MATERIAL",
@@ -1013,8 +1016,9 @@ def baca_indent_word(docx):
         mi = re.search(r'<w:ind [^>]*w:firstLine="(\d+)"', m.group(0))
         ind_gaya[m.group(1)] = int(mi.group(1)) if mi else 0
     for p in re.findall(r"<w:p[ >].*?</w:p>", doc, flags=re.S):
-        teks = "".join(re.findall(r"<w:t[^>]*>([^<]*)", p))
-        if not teks.strip():
+        teks_w = "".join(re.findall(r"<w:t[^>]*>([^<]*)", p))
+        teks_wm = "".join(re.findall(r"<(?:w|m):t[^>]*>([^<]*)", p))
+        if not teks_wm.strip():
             continue
         ppr = re.search(r"<w:pPr>.*?</w:pPr>", p, flags=re.S)
         ppr = ppr.group(0) if ppr else ""
@@ -1026,7 +1030,10 @@ def baca_indent_word(docx):
             ms = re.search(r'<w:pStyle w:val="([^"]+)"', ppr)
             indent = ind_gaya.get(ms.group(1) if ms else "Normal", ind_gaya.get("Normal", 0))
         if indent < 20:
-            hasil.add(kunci_paragraf(teks))
+            if teks_w.strip():
+                hasil.add(kunci_paragraf(teks_w))
+            if teks_wm.strip():
+                hasil.add(kunci_paragraf(teks_wm))
     return hasil
 
 
@@ -1051,6 +1058,82 @@ def _buka_tabel_pembungkus(blk):
     if c[1][1] and not inner["c"][1][1]:
         inner["c"][1][1] = c[1][1]
     return sel_isi[0]
+
+
+def _tabel_rumus(blk):
+    """Deteksi tabel layout Word berisi persamaan matematika (+ nomor "(n)" opsional).
+    Mengembalikan daftar item {"jenis": "rumus", ...} bila seluruh baris hanya rumus, atau None."""
+    if not isinstance(blk, dict) or blk.get("t") != "Table":
+        return None
+    c = blk["c"]
+    ket_cap = stringify([x for b in (c[1][1] or []) for x in (inlines_of(b) or [])]).strip()
+    if ket_cap:
+        return None
+    baris = list(c[3][1]) + [r for bd in c[4] for r in list(bd[2]) + list(bd[3])] + list(c[5][1])
+    if not (1 <= len(baris) <= 6):
+        return None
+
+    def _buka_hiasan(inl):
+        cur = list(inl or [])
+        while len(cur) == 1 and cur[0].get("t") in ("Strong", "Emph", "Span"):
+            inner = cur[0]["c"][1] if cur[0].get("t") == "Span" else cur[0]["c"]
+            cur = list(inner)
+        return cur
+
+    def _sel_rumus(inl):
+        rb = rumus_bernomor(inl)
+        if rb:
+            return rb[0], rb[1]
+        isi = [x for x in _buka_hiasan(inl)
+               if x.get("t") not in ("Space", "SoftBreak", "LineBreak")
+               and not (x.get("t") == "Str" and (not x["c"].strip() or x["c"].strip() in (",", ".", ";")))]
+        math_nodes = [x for x in isi if x.get("t") == "Math"]
+        if len(math_nodes) == 1 and len(isi) == 1:
+            tex = re.sub(r"(?:\\[ ,;:!]|\\q?quad|~|\s)+$", "", math_nodes[0]["c"][1])
+            return tex, None
+        return None
+
+    hasil = []
+    for row in baris:
+        cells = row[1]
+        if not (1 <= len(cells) <= 3):
+            return None
+        non_kosong = []
+        for cell in cells:
+            blks = cell[4]
+            if any(not isinstance(b, dict) or b.get("t") not in ("Para", "Plain") for b in blks):
+                return None
+            inl_sel = [x for b in blks for x in (inlines_of(b) or []) if isinstance(x, dict)]
+            if stringify(inl_sel).strip() or any(x.get("t") == "Math" for x in inl_sel):
+                non_kosong.append(inl_sel)
+        if len(non_kosong) == 1:
+            sel_inl = non_kosong[0]
+            if not any(x.get("t") == "Math" for x in _buka_hiasan(sel_inl)):
+                return None
+            res = _sel_rumus(sel_inl)
+            if not res:
+                return None
+            tex, nomor = res
+            hasil.append({"jenis": "rumus", "tex": tex, "nomor": nomor, "inl": sel_inl})
+        elif len(non_kosong) == 2:
+            a, b_inl = non_kosong
+            ma = RE_NOMOR_RUMUS.match(stringify(a).strip())
+            mb = RE_NOMOR_RUMUS.match(stringify(b_inl).strip())
+            if mb and not ma:
+                res = _sel_rumus(a)
+                if not res or res[1] is not None:
+                    return None
+                hasil.append({"jenis": "rumus", "tex": res[0], "nomor": mb.group(1), "inl": a})
+            elif ma and not mb:
+                res = _sel_rumus(b_inl)
+                if not res or res[1] is not None:
+                    return None
+                hasil.append({"jenis": "rumus", "tex": res[0], "nomor": ma.group(1), "inl": b_inl})
+            else:
+                return None
+        else:
+            return None
+    return hasil if hasil else None
 
 
 def ubah_isi(blocks, workdir, laporan, di_tempat=False):
@@ -1124,9 +1207,16 @@ def ubah_isi(blocks, workdir, laporan, di_tempat=False):
         return hasil
     blocks = pecah_judul(buka_div(blocks))
     items = []
+    idx_tbl_word = 0
     for b in blocks:
         t = b.get("t")
         if t == "Table":
+            cur_i_word = idx_tbl_word
+            idx_tbl_word += 1
+            eq_items = _tabel_rumus(b)
+            if eq_items:
+                items.extend(eq_items)
+                continue
             # FIX-KET-TABEL-PANDOC: keterangan Word yang dikenali pandoc sebagai caption tabel
             # dijadikan item keterangan biasa (di atas tabel), caption pandoc dikosongkan.
             ket_pd = stringify([x for blk in (b["c"][1][1] or []) for x in (inlines_of(blk) or [])]).strip()
@@ -1134,7 +1224,7 @@ def ubah_isi(blocks, workdir, laporan, di_tempat=False):
                 inl_pd = [x for blk in b["c"][1][1] for x in (inlines_of(blk) or [])]
                 items.append({"jenis": "ket", "teks": ket_pd, "inl": inl_pd})
                 b["c"][1] = [None, []]
-            items.append({"jenis": "tabel", "blok": b})
+            items.append({"jenis": "tabel", "blok": b, "i_word": cur_i_word})
             continue
         if t == "Figure":
             # FIX-BLOK-FIGURE: blok Figure pandoc (gambar + keterangan Word yang dikenali pandoc)
@@ -1171,10 +1261,15 @@ def ubah_isi(blocks, workdir, laporan, di_tempat=False):
             continue
         if t in ("OrderedList", "BulletList"):
             # FIX-DAFTAR-JUDUL: judul bagian yang diketik sebagai item List Paragraph
-            # (artikel 388: INTRODUCTION, LITERATURE REVIEW, RESEARCH METHODS)
+            # (artikel 388: INTRODUCTION, LITERATURE REVIEW, RESEARCH METHODS) atau deklarasi akhir
             daftar_item = b["c"][1] if t == "OrderedList" else b["c"]
-            teks_item = [stringify(gabung_inline_item(it)).strip() for it in daftar_item]
-            if teks_item and all(x and is_header(x, ketat=True) for x in teks_item):
+            inl_item = [gabung_inline_item(it) for it in daftar_item]
+            teks_item = [teks_judul(inl_it) for inl_it in inl_item]
+            if teks_item and all(
+                    x and (is_header(x, ketat=True)
+                           or ((only_wrapped(inl_it, "Strong") or x == x.upper())
+                               and judul_bagian_akhir(bersih_nomor(x))))
+                    for x, inl_it in zip(teks_item, inl_item)):
                 for x in teks_item:
                     items.append({"jenis": "bagian", "teks": bersih_nomor(x).upper()})
                 continue
@@ -1632,7 +1727,7 @@ def ubah_isi(blocks, workdir, laporan, di_tempat=False):
                 out.append(blok_g)
         elif j == "tabel":
             stat["tabel"] += 1
-            i_word = stat.get("tabel_pandoc", 0)                # FIX-GARIS-TABEL: indeks tabel docx
+            i_word = it.get("i_word", stat.get("tabel_pandoc", 0))  # FIX-GARIS-TABEL: indeks tabel docx
             stat["tabel_pandoc"] = stat.get("tabel_pandoc", 0) + 1 + len(it.get("panel", []))
             tb = it["blok"]["c"]
             jml_kolom = len(tb[2])
@@ -1788,9 +1883,16 @@ def ubah_isi(blocks, workdir, laporan, di_tempat=False):
                         out.append(raw_b("#celah()"))
                     if it["blok"].get("t") == "Para":
                         it["blok"]["c"] = [raw_i("#h(-25pt)")] + it["blok"]["c"]
-                elif (sebelum in ("wawancara", "daftar", "berlabel") or rumus_sebelum) and \
-                        kunci_paragraf(stringify(it["inl"])) in TANPA_INDENT and it["blok"].get("t") == "Para":
-                    it["blok"]["c"] = [raw_i("#h(-25pt)")] + it["blok"]["c"]
+                else:
+                    teks_p = stringify(it["inl"]).lstrip()
+                    kunci_penuh = kunci_paragraf(teks_p)
+                    kunci_non_math = kunci_paragraf(stringify([x for x in it["inl"] if x.get("t") != "Math"]))
+                    tanpa_ind = kunci_penuh in TANPA_INDENT or (bool(kunci_non_math) and kunci_non_math in TANPA_INDENT)
+                    lanjutan_rumus = rumus_sebelum and bool(teks_p) and teks_p[0].islower()
+                    if it["blok"].get("t") == "Para" and (
+                            lanjutan_rumus
+                            or ((sebelum in ("wawancara", "daftar", "berlabel") or rumus_sebelum) and tanpa_ind)):
+                        it["blok"]["c"] = [raw_i("#h(-25pt)")] + it["blok"]["c"]
                 out.append(it["blok"])
         else:
             out.append(it["blok"])
@@ -1925,18 +2027,14 @@ def qa(pdf, meta, stat, laporan, teks_sumber, peringatan_typst):
                         if dpi < 150:
                             hasil["peringatan"].append(
                                 "Gambar beresolusi rendah ({:.0f} dpi) di halaman {}".format(dpi, i + 1))
-            # FIX-HAL-AKHIR-TIPIS: halaman terakhir yang hanya berisi beberapa baris
-            if doc.page_count > 1:
-                akhir = doc[doc.page_count - 1]
-                ys = {round(l["spans"][0]["origin"][1]) + (1000 if l["bbox"][0] >= 290 else 0)
-                      for bl in akhir.get_text("dict")["blocks"] for l in bl.get("lines", [])
-                      if l["spans"] and 100 < l["bbox"][1] < 765 and "".join(x["text"] for x in l["spans"]).strip()}
-                if len(ys) < 12:
-                    hasil["masalah"].append("Halaman terakhir hanya berisi {} baris".format(len(ys)))
+        n_akhir_tipis = halaman_akhir_tipis(pdf)        # FIX-HAL-AKHIR-TIPIS
+        if n_akhir_tipis is not None:
+            hasil["masalah"].append("Halaman terakhir hanya berisi {} baris".format(n_akhir_tipis))
         for h_k, k_k in halaman_kosong_bawah(pdf):        # FIX-RUANG-KOSONG
             hasil["masalah"].append("Halaman {} kosong {:.0f} pt di bagian bawah".format(h_k, k_k))
         for h_l, n_l in baris_luber(pdf):                # FIX-TEKS-LUBER
             hasil["masalah"].append("{} baris teks melewati dasar kolom di halaman {}".format(n_l, h_l))
+        hasil["masalah"].extend(teks_tumpuk_objek(pdf))
         # FIX-QA-SOFT-HYPHEN: soft hyphen tidak terlihat di PDF; jangan dianggap teks hilang.
         pdf_teks = re.sub(r"\s+", " ", " ".join(semua)).replace("\xad", "")
         # FIX-QA-HURUF: judul bagian di PDF ditulis KAPITAL; bandingkan tanpa membedakan huruf.
@@ -2442,16 +2540,40 @@ def render_chart_docx(docx_in, workdir, laporan, font_chart=None, ukuran_chart=1
         ctypes = ctypes.replace("<Default ", '<Default Extension="png" ContentType="image/png"/><Default ', 1)
     tmp = os.path.join(workdir, "_chart")
     os.makedirs(tmp, exist_ok=True)
+
+    def _par_chart_terisolasi(par_xml, drawing_xml):
+        m_ext = re.search(r"<wp:extent\b[^>]*/>", drawing_xml)
+        m_gr = re.search(pola_chart, drawing_xml, flags=re.S)
+        if m_ext and m_gr:
+            m_docpr = re.search(r"<wp:docPr\b[^>]*(?:/>|>.*?</wp:docPr>)", drawing_xml, flags=re.S)
+            docpr = m_docpr.group(0) if m_docpr else '<wp:docPr id="1" name="Chart"/>'
+            return (
+                '<w:p><w:r><w:drawing>'
+                '<wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"'
+                ' distT="0" distB="0" distL="0" distR="0">'
+                '{ext}<wp:effectExtent l="0" t="0" r="0" b="0"/>{docpr}<wp:cNvGraphicFramePr/>{gr}'
+                '</wp:inline></w:drawing></w:r></w:p>'
+            ).format(ext=m_ext.group(0), docpr=docpr, gr=m_gr.group(0))
+        return re.sub(
+            r"<w:r\b[^>]*>.*?</w:r>",
+            lambda mr: mr.group(0) if re.search(pola_chart, mr.group(0), flags=re.S) else "",
+            par_xml,
+            flags=re.S,
+        )
+
     n = 0
     for k, par in enumerate(para_chart, 1):
         jenis_g = "chart" if "drawingml/2006/chart" in par else "diagram"
+        m_draw = re.search(r"<w:drawing\b[^>]*>(?:(?!</w:drawing>).)*?" + pola_chart + r".*?</w:drawing>", par, flags=re.S)
+        drawing_xml = m_draw.group(0) if m_draw else par
+        par_mini = _par_chart_terisolasi(par, drawing_xml)
         mini = os.path.join(tmp, "{}{}.docx".format(jenis_g, k))
         with zipfile.ZipFile(mini, "w", zipfile.ZIP_DEFLATED) as z:
             for nama, data in isi.items():
                 if nama == "word/document.xml":
                     # FIX-CHART-MINI: indeks awal/akhir dihitung pada doc ASLI; memakai doc yang
                     # sudah dimutasi membuat mini docx chart berikutnya rusak (gagal dimuat).
-                    data = (doc_asli[:awal] + par + sect + doc_asli[akhir:]).encode("utf-8")
+                    data = (doc_asli[:awal] + par_mini + sect + doc_asli[akhir:]).encode("utf-8")
                 z.writestr(nama, data)
         rc, out, err = jalankan_soffice(mini, tmp)
         pdf = mini[:-5] + ".pdf"
@@ -2501,7 +2623,32 @@ def render_chart_docx(docx_in, workdir, laporan, font_chart=None, ukuran_chart=1
                   '<a:stretch><a:fillRect/></a:stretch></pic:blipFill>'
                   '<pic:spPr><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic>'
                   '</a:graphicData></a:graphic>').format(n=nama_png, r=rid)
-        par_baru = re.sub(pola_chart, lambda m: gambar, par, count=1, flags=re.S)
+        teks_par = "".join(re.findall(
+            r"<w:t[^>]*>([^<]*)", re.sub(r"<w:drawing\b[^>]*>.*?</w:drawing>", "", par, flags=re.S)
+        )).strip()
+        is_ket_par = bool(teks_par) and (
+            is_caption(teks_par) or (is_caption_lemah(teks_par) and not teks_par.endswith("."))
+        )
+        if teks_par and "<wp:anchor" in drawing_xml and not is_ket_par and m_draw:
+            # Pisahkan chart mengambang dari paragraf narasi agar pandoc membacanya di posisi urut
+            m_ext = re.search(r"<wp:extent\b[^>]*/>", drawing_xml)
+            ext_tag = m_ext.group(0) if m_ext else '<wp:extent cx="{}" cy="{}"/>'.format(
+                int((kotak.width + 4) * 12700), int((kotak.height + 4) * 12700))
+            m_docpr = re.search(r"<wp:docPr\b[^>]*(?:/>|>.*?</wp:docPr>)", drawing_xml, flags=re.S)
+            docpr_tag = m_docpr.group(0) if m_docpr else '<wp:docPr id="{}" name="{}"/>'.format(80000 + k, nama_png)
+            par_img = (
+                '<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:drawing>'
+                '<wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"'
+                ' distT="0" distB="0" distL="0" distR="0">'
+                '{ext}<wp:effectExtent l="0" t="0" r="0" b="0"/>{docpr}<wp:cNvGraphicFramePr/>{gr}'
+                '</wp:inline></w:drawing></w:r></w:p>'
+            ).format(ext=ext_tag, docpr=docpr_tag, gr=gambar)
+            par_teks = par.replace(drawing_xml, "", 1)
+            m_posv = re.search(r"<wp:positionV\b[^>]*>.*?<wp:posOffset>(-?\d+)</wp:posOffset>", drawing_xml, flags=re.S)
+            sebelum_par = bool(m_posv and int(m_posv.group(1)) < 0)
+            par_baru = (par_img + par_teks) if sebelum_par else (par_teks + par_img)
+        else:
+            par_baru = re.sub(pola_chart, lambda m: gambar, par, count=1, flags=re.S)
         doc = doc.replace(par, par_baru, 1)
         n += 1
     isi["word/document.xml"] = doc.encode("utf-8")
@@ -4289,16 +4436,23 @@ def footer_target(pdf, teks):
     return hasil, masalah
 
 
-def sisipkan_kaki_naik(teks, u):
-    """Sisipkan #kaki-naik(h, 11.0pt) bila kedua kolom hlm non-akhir kurang 11 pt dan sejajar."""
+def _kandidat_kaki_naik(teks, u, pos=None):
+    """Daftar (h, target_d) untuk halaman non-akhir yang kedua kolomnya kurang 11/22 pt dan sejajar."""
     if not u or not u.get("halaman"):
-        return teks, []
-    kepala = '#import "/template_jurnal.typ": *\n'
-    if kepala not in teks:
-        return teks, []
-    daftar_h = []
-    teks_baru = teks
+        return []
+    hal_objek_tengah = set()
+    if pos:
+        for lbl, v in pos.items():
+            mo = re.fullmatch(r"objek-info-(\d+)", lbl)
+            if not mo:
+                continue
+            k = int(mo[1])
+            if objek_penuh_teks(teks, k) and not objek_frozen_teks(teks, k) and v[3] > 105.0:
+                hal_objek_tengah.add(v[1])
+    kandidat = []
     for h in range(1, u["halaman"]):
+        if h in hal_objek_tengah:
+            continue
         xs = [x for x in u.get("kolom", []) if x.get("hal") == h]
         if len(xs) != 2:
             continue
@@ -4313,11 +4467,25 @@ def sisipkan_kaki_naik(teks, u):
                     and kanan.get("akhir_baseline") is not None
                     and abs(kiri["akhir_baseline"] - kanan["akhir_baseline"]) <= ALIGN_EPS):
                 pola = r"^#kaki-naik\({},".format(h)
-                if not re.search(pola, teks_baru, flags=re.M):
-                    sisipan = "#kaki-naik({}, {:.1f}pt)\n".format(h, target_d)
-                    teks_baru = teks_baru.replace(kepala, kepala + sisipan, 1)
-                    daftar_h.append(h)
+                if not re.search(pola, teks, flags=re.M):
+                    kandidat.append((h, target_d))
                 break
+    return kandidat
+
+
+def sisipkan_kaki_naik(teks, u, pos=None):
+    """Sisipkan #kaki-naik(h, 11.0pt/22.0pt) bila kedua kolom hlm non-akhir kurang dan sejajar."""
+    kepala = '#import "/template_jurnal.typ": *\n'
+    if kepala not in teks:
+        return teks, []
+    daftar_h = []
+    teks_baru = teks
+    for h, target_d in _kandidat_kaki_naik(teks, u, pos=pos):
+        pola = r"^#kaki-naik\({},".format(h)
+        if not re.search(pola, teks_baru, flags=re.M):
+            sisipan = "#kaki-naik({}, {:.1f}pt)\n".format(h, target_d)
+            teks_baru = teks_baru.replace(kepala, kepala + sisipan, 1)
+            daftar_h.append(h)
     return teks_baru, daftar_h
 
 
@@ -5397,6 +5565,7 @@ def ukur_layout_ketat(pdf, pos, teks):
         masalah.append("{} baris melewati dasar hlm fisik {}".format(n, h))
     for k, h, lebih in objek_luber(pos, teks):
         masalah.append("Objek {} meluber {:.2f} pt di hlm fisik {}".format(k, lebih, h))
+    masalah += teks_tumpuk_objek(pdf, pos, teks)
     if re.search(r"#set\s+text\([^)\n]*(?:tracking|spacing|widow:\s*0%|orphan:\s*0%)", teks):
         masalah.append("Aturan tipografi terlarang dalam body")
     _, footer_galat = footer_target(pdf, teks)
@@ -5423,9 +5592,12 @@ def kunci_layout_ketat(u):
     kekurangan estetis; jangan pernah menukarnya dengan beberapa kolom kanan pendek."""
     kiri = sum(1 for x in u["kolom"]
                if x["kol"] == 0 and not kolom_sah(x, u["halaman"]))
+    fatal = sum(1 for m in u.get("masalah", [])
+                if "melewati dasar" in m or "tidak konvergen" in m.lower()
+                or "menabrak" in m or "Footer hlm fisik" in m)
     sisa = sum(abs(x["kurang"]) for x in u["kolom"]
                if not kolom_sah(x, u["halaman"]))
-    return (len(u["masalah"]) + 999 * kiri, round(sisa, 4), u["halaman"])
+    return (len(u["masalah"]) + 999 * (kiri + fatal), round(sisa, 4), u["halaman"])
 
 
 def calon_potong_ketat(teks, pdf, pos, u):
@@ -5456,6 +5628,8 @@ def calon_objek_ketat(body, keputusan, pos, u):
     buruk_keras |= {t["hal"] for t in u["tunggal"]} | {g["hal"] for g in u["grid"]}
     awal_c = HALAMAN_AWAL_CETAK[0] or 1
     for m_str in u.get("masalah", []):
+        if "Halaman terakhir" in m_str:
+            buruk_keras.add(u["halaman"])
         for h_m in re.findall(r"hlm(?: fisik)? (\d+)|Halaman (\d+)", m_str):
             h_val = int(h_m[0] or h_m[1])
             h_fis = h_val - awal_c + 1 if awal_c > 1 and h_val >= awal_c else h_val
@@ -5558,9 +5732,23 @@ def calon_objek_ketat(body, keputusan, pos, u):
             h_gambar = uk[1] * skala
             tetap = tinggi_nyata - h_gambar
             slot_asal = math.ceil((tinggi_nyata + extra) / 11.0 - 0.001)
-            # Prioritaskan ambang slot grid eksak dulu, lalu persentase; deduplikasi per slot 11 pt.
+            # Prioritaskan ambang slot grid eksak dulu (utamakan defisit halaman ini), lalu persentase;
+            # deduplikasi per slot 11 pt.
+            defisit_hal = sorted({
+                int(round(abs(x["kurang"]) / 11.0))
+                for x in u.get("kolom", [])
+                if x.get("hal") == info[1] and not kolom_sah(x, u["halaman"])
+                and 11.0 - ALIGN_EPS <= abs(x.get("kurang", 0.0)) <= 77.0 + ALIGN_EPS
+            })
+            urutan_delta = []
+            for d_h in defisit_hal:
+                if -d_h not in urutan_delta:
+                    urutan_delta.append(-d_h)
+            for d_std in (-1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6):
+                if d_std not in urutan_delta:
+                    urutan_delta.append(d_std)
             kandidat_skala = []
-            for delta in (-1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6):
+            for delta in urutan_delta:
                 target = (slot_asal + delta) * 11.0
                 kandidat_skala.append((delta, round((target - tetap - extra - 0.2) / uk[1], 3)))
             kandidat_skala.extend(
@@ -5892,6 +6080,97 @@ def baris_luber(pdf):
                 hasil.append((h, n))
     return hasil
 
+
+def teks_tumpuk_objek(pdf, pos=None, teks=""):
+    """Deteksi teks narasi yang bertabrakan/tumpuk dengan gambar atau kotak objek non-beku."""
+    try:
+        import pymupdf as fitz
+    except ImportError:
+        import fitz
+    pm_beku = pm_beku_teks(teks) if teks else set()
+    rentang_beku = []
+    obj_beku = []
+    obj_aktif = []
+    if pos:
+        for n in pm_beku:
+            v = pos.get("pm-{}".format(n))
+            if not v:
+                continue
+            kol_pm = 0 if v[2] < 300 else 1
+            y_a = v[3] - 2.0
+            ve = pos.get("frag-akhir-{}-0".format(n))
+            y_b = (ve[3] + 13.0) if ve else (y_a + 50.0)
+            rentang_beku.append((v[1], kol_pm, y_a, y_b))
+        for lbl, vo in pos.items():
+            mo = re.fullmatch(r"objek-info-(\d+)", lbl)
+            if not mo:
+                continue
+            no = int(mo[1])
+            penuh = bool(teks) and objek_penuh_teks(teks, no)
+            x0 = 76.535 if penuh else (76.535 if vo[2] < 300 else 305.135)
+            x1 = 518.735 if penuh else (290.135 if vo[2] < 300 else 518.735)
+            h_ob = vo[1]
+            y0 = vo[3]
+            ak = pos.get("objek-akhir-{}".format(no))
+            if ak and ak[1] == h_ob:
+                y1 = ak[3]
+            elif isinstance(vo[0], (tuple, list)) and len(vo[0]) > 1 and float(vo[0][1]) > 0:
+                y1 = y0 + float(vo[0][1])
+            else:
+                y1 = y0
+            if teks and objek_frozen_teks(teks, no):
+                obj_beku.append((h_ob, x0, y0, x1, y1))
+            elif y1 - y0 >= 12.0:
+                obj_aktif.append((no, h_ob, x0, y0, x1, y1))
+
+    masalah = []
+    with fitz.open(pdf) as doc:
+        for h, page in enumerate(doc, 1):
+            imgs = []
+            for im in page.get_image_info():
+                ix0, iy0, ix1, iy1 = im["bbox"]
+                if (ix1 - ix0) < 30.0 or (iy1 - iy0) < 20.0:
+                    continue
+                if iy0 < 100.0 or iy1 > 765.0:
+                    continue
+                cx, cy = 0.5 * (ix0 + ix1), 0.5 * (iy0 + iy1)
+                if any(bh == h and bx0 - 2.0 <= cx <= bx1 + 2.0 and by0 - 2.0 <= cy <= by1 + 2.0
+                       for bh, bx0, by0, bx1, by1 in obj_beku):
+                    continue
+                imgs.append((ix0, iy0, ix1, iy1))
+            if imgs:
+                tabrak_img = False
+                for blk in blok_teks(pdf, h):
+                    for ln in blk.get("lines", []):
+                        sp = [s for s in ln.get("spans", []) if s.get("text", "").strip() and s.get("size", 0) >= 8.0]
+                        if not sp:
+                            continue
+                        lx0, ly0, lx1, ly1 = ln["bbox"]
+                        if ly0 < 100.0 or ly1 > 765.0:
+                            continue
+                        kol_l = 0 if lx1 <= 300 else (1 if lx0 >= 290 else -1)
+                        if any(rh == h and (rkol == kol_l or rkol == -1) and ya <= ly0 <= yb
+                               for rh, rkol, ya, yb in rentang_beku):
+                            continue
+                        if any(min(lx1, ix1) - max(lx0, ix0) > 4.0 and min(ly1, iy1) - max(ly0, iy0) > 2.5
+                               for ix0, iy0, ix1, iy1 in imgs):
+                            tabrak_img = True
+                            break
+                    if tabrak_img:
+                        break
+                if tabrak_img:
+                    masalah.append("Teks menabrak gambar di hlm fisik {}".format(h))
+    if pos and obj_aktif:
+        for lbl, vp in pos.items():
+            mp = re.fullmatch(r"pm-(\d+)", lbl)
+            if not mp or int(mp[1]) in pm_beku:
+                continue
+            ph, px, py = vp[1], vp[2], vp[3]
+            for no, oh, ox0, oy0, ox1, oy1 in obj_aktif:
+                if ph == oh and ox0 - 2.0 <= px <= ox1 - 2.0 and oy0 + 3.0 <= py <= oy1 - 3.0:
+                    masalah.append("Teks menabrak objek {} di hlm fisik {}".format(no, ph))
+    return list(dict.fromkeys(masalah))
+
 def isi_bawah(pdf, h):
     """FIX-KAKI-AMAN: ujung bawah isi halaman h (teks bukan footer, gambar, garis/gambar vektor)."""
     try:
@@ -5943,6 +6222,22 @@ def halaman_kosong_bawah(pdf, batas=33.0):
             if bawah and kosong > batas:
                 hasil.append((i + 1, kosong))
     return hasil
+
+
+def halaman_akhir_tipis(pdf, min_baris=12):
+    """FIX-HAL-AKHIR-TIPIS: bila PDF > 1 halaman dan halaman terakhir berisi < min_baris
+    baris teks terlihat, kembalikan jumlah baris tersebut; jika cukup kembalikan None."""
+    jml_hal = _jumlah_halaman(pdf)
+    if jml_hal <= 1:
+        return None
+    ys = {
+        round(l["spans"][0]["origin"][1]) + (1000 if l["bbox"][0] >= 290 else 0)
+        for bl in blok_teks(pdf, jml_hal)
+        for l in bl.get("lines", [])
+        if l.get("spans") and 100 < l["bbox"][1] < 765
+        and "".join(x["text"] for x in l["spans"]).strip()
+    }
+    return len(ys) if len(ys) < min_baris else None
 
 
 def lubang_kolom(pdf, pos, penuh_obj, teks=""):
@@ -6089,27 +6384,49 @@ def nilai_tata_letak(teks, body_path, workdir, penuh_obj, skala):
     if "did not converge" in err:
         u["masalah"].append("Kompilasi tidak konvergen")
         u["lulus"] = False
-    teks_baru, daftar_h = sisipkan_kaki_naik(teks, u)
+    kepala = '#import "/template_jurnal.typ": *\n'
     teks_pakai = teks
-    if daftar_h:
-        with open(body_path, "w", encoding="utf-8") as f:
-            f.write(teks_baru)
-        rc2, _, err2 = jalankan([TYPST, "compile", "--root", BASE, "--font-path",
-                                os.path.join(BASE, "fonts"), main, pdf])
-        pos2, _ = kueri_posisi(main) if rc2 == 0 else (None, "")
-        u2 = ukur_layout_ketat(pdf, pos2, teks_baru) if pos2 else None
-        if u2 and "did not converge" in err2:
-            u2["masalah"].append("Kompilasi tidak konvergen")
-            u2["lulus"] = False
-        if u2 and len(u2["masalah"]) < len(u["masalah"]) and u2["halaman"] <= u["halaman"]:
-            teks_pakai = teks_baru
-            u = u2
-            pos = pos2
-        else:
+    butuh_pulihkan = False
+    if kepala in teks_pakai:
+        for h_kn, d_kn in _kandidat_kaki_naik(teks_pakai, u, pos=pos):
+            pola_kn = r"^#kaki-naik\({},".format(h_kn)
+            if re.search(pola_kn, teks_pakai, flags=re.M):
+                continue
+            calon = teks_pakai.replace(kepala, kepala + "#kaki-naik({}, {:.1f}pt)\n".format(h_kn, d_kn), 1)
             with open(body_path, "w", encoding="utf-8") as f:
-                f.write(teks)
-            jalankan([TYPST, "compile", "--root", BASE, "--font-path",
-                      os.path.join(BASE, "fonts"), main, pdf])
+                f.write(calon)
+            rc2, _, err2 = jalankan([TYPST, "compile", "--root", BASE, "--font-path",
+                                    os.path.join(BASE, "fonts"), main, pdf])
+            if rc2 != 0 or "did not converge" in err2:
+                butuh_pulihkan = True
+                continue
+            pos2, _ = kueri_posisi(main)
+            if not pos2:
+                butuh_pulihkan = True
+                continue
+            u2 = ukur_layout_ketat(pdf, pos2, calon)
+            luber_kn = any("melewati dasar hlm fisik {}".format(h_kn) in m
+                           or "Footer hlm fisik {}".format(h_kn) in m
+                           for m in u2["masalah"])
+            masalah_baru = set(u2["masalah"]) - set(u["masalah"])
+            fatal_baru = any(
+                "melewati dasar" in m or "meluber" in m or "menabrak" in m
+                or "tidak konvergen" in m.lower() or "Footer hlm fisik" in m
+                for m in masalah_baru
+            )
+            if (u2["halaman"] <= u["halaman"] and not luber_kn and not fatal_baru
+                    and not baris_luber(pdf)
+                    and kunci_layout_ketat(u2) < kunci_layout_ketat(u)
+                    and len(u2["masalah"]) < len(u["masalah"])):
+                teks_pakai, u, pos = calon, u2, pos2
+                butuh_pulihkan = False
+            else:
+                butuh_pulihkan = True
+    if butuh_pulihkan:
+        with open(body_path, "w", encoding="utf-8") as f:
+            f.write(teks_pakai)
+        jalankan([TYPST, "compile", "--root", BASE, "--font-path",
+                  os.path.join(BASE, "fonts"), main, pdf])
     r = dict(kiri=sum(max(0, x["kurang"]) / 11 for x in u["kolom"] if x["kol"] == 0),
              kanan_lebih=sum(max(0, x["kurang"]) / 11 for x in u["kolom"]
                              if x["kol"] == 1 and x["hal"] != u["halaman"]),
@@ -6229,6 +6546,8 @@ def nilai_kandidat_layout(u, keputusan, header, cuts=()):
                      if x["kol"] == 1 and x["hal"] != u["halaman"] and x["kurang"] > ALIGN_EPS)
     keras = len(u["grid"]) + len(u["tunggal"])
     keras += sum("meluber" in m or "melewati dasar" in m or "penanda" in m.lower()
+                 or "menabrak" in m or "tidak konvergen" in m.lower()
+                 or "Footer hlm fisik" in m
                  or "SESUDAH judul bagian" in m or "Pita teks" in m or "terjepit" in m
                  or "Lubang kolom" in m or "kosong" in m
                  or "Kolom kanan lebih panjang" in m or "hanya berisi" in m
@@ -6250,6 +6569,8 @@ def nilai_kandidat_layout(u, keputusan, header, cuts=()):
 def spesifikasi_potong_layout(teks, pdf, pos, u, teks_dasar=None):
     tidak_sah_set = {x["hal"] for x in u["kolom"] if not kolom_sah(x, u["halaman"])}
     for m_str in u.get("masalah", []):
+        if "Halaman terakhir" in m_str:
+            tidak_sah_set.add(u["halaman"])
         for h_m in re.findall(r"hlm(?: fisik)? (\d+)|Halaman (\d+)", m_str):
             h_val = int(h_m[0] or h_m[1])
             awal_c = HALAMAN_AWAL_CETAK[0] or 1
@@ -6310,6 +6631,14 @@ def pilih_kandidat(body_dasar, body_path, workdir, keputusan, kandidat, laporan,
         return dict(kp=copy.deepcopy(kp), header=header, cuts=list(cuts), asal=asal,
                     akhir_seimbang=akhir_seimbang)
 
+    def _isu_struktural(u_p):
+        buruk_p = [x for x in u_p["kolom"] if not kolom_sah(x, u_p["halaman"])]
+        non_kol = sum(
+            1 for m in u_p["masalah"]
+            if not m.startswith(("Kolom kiri ", "Kolom kanan "))
+        )
+        return len(buruk_p) + non_kol
+
     while frontier and evaluasi < maks and time.monotonic() - mulai < BATAS_WAKTU[0]:
         generasi += 1
         for state in frontier:
@@ -6349,12 +6678,16 @@ def pilih_kandidat(body_dasar, body_path, workdir, keputusan, kandidat, laporan,
             try:
                 for h_k, k_k in halaman_kosong_bawah(pdf):
                     tambahan.append("Halaman {} kosong {:.0f} pt di bagian bawah".format(h_k, k_k))
+                n_tipis = halaman_akhir_tipis(pdf)
+                if n_tipis is not None:
+                    tambahan.append("Halaman terakhir hanya berisi {} baris".format(n_tipis))
             except Exception:       # PyMuPDF punya FileNotFoundError sendiri (bukan OSError)
                 pass        # kandidat uji tanpa PDF (unit test dengan pengukuran tiruan)
             u["masalah"] = list(dict.fromkeys(u["masalah"] + tambahan))
             u["lulus"] = not u["masalah"]
             state.update(text=text, u=u, pos=pos, expanded=False,
                          score=nilai_kandidat_layout(u, state["kp"], state["header"], cuts=state["cuts"]))
+            prev_min_isu = min((_isu_struktural(p["u"]) for p in population), default=999)
             population.append(state)
             prev_best_cnt = len(terbaik["u"]["masalah"]) if terbaik else 999
             prev_best_keras = terbaik["score"][0] if terbaik else 999
@@ -6381,21 +6714,34 @@ def pilih_kandidat(body_dasar, body_path, workdir, keputusan, kandidat, laporan,
             except Exception:
                 state["tarik_next"] = []
             state["pita_moves"] = []
+
+            def _kp_ubah_jenis(obj_id, jenis_baru):
+                kp_baru = copy.deepcopy(state["kp"])
+                kp_baru[obj_id] = dict(kp_baru[obj_id], jenis=jenis_baru)
+                for mk in ("target", "mode", "n_pm", "teks_baris", "maju", "maju_hal", "lanjut", "letak"):
+                    kp_baru[obj_id].pop(mk, None)
+                return kp_baru
+
+            def _bisa_apung_objek(obj_id, jenis_baru):
+                if obj_id not in state["kp"] or state["kp"][obj_id].get("jenis") == jenis_baru:
+                    return False
+                I_o = pos.get("objek-info-{}".format(obj_id))
+                A_o = pos.get("objek-akhir-{}".format(obj_id))
+                if _tabel_lintas_sejati(body_dasar, obj_id, I_o, A_o):
+                    return False
+                return (not body_dasar[slice(*blok_objek(body_dasar, obj_id))].startswith("#tabel(")
+                        or tabel_baris_body(body_dasar, obj_id) < 15)
+
             for pt in pita_list:
-                if pt["letak"] in ("atas", "tengah"):
+                if pt["letak"] == "bawah":
+                    k1 = pt.get("atas")
+                    if _bisa_apung_objek(k1, "bawah"):
+                        state["pita_moves"].append(_kp_ubah_jenis(k1, "bawah"))
+                elif pt["letak"] in ("atas", "tengah"):
                     k2 = pt.get("bawah")
-                    I_k2 = pos.get("objek-info-{}".format(k2))
-                    A_k2 = pos.get("objek-akhir-{}".format(k2))
-                    lintas_k2 = _tabel_lintas_sejati(body_dasar, k2, I_k2, A_k2)
-                    if (pt["letak"] == "tengah" and k2 in state["kp"] and not lintas_k2
-                            and state["kp"][k2].get("jenis") != "bawah"
-                            and (not body_dasar[slice(*blok_objek(body_dasar, k2))].startswith("#tabel(")
-                                 or tabel_baris_body(body_dasar, k2) < 15)):
-                        kp_bawah = copy.deepcopy(state["kp"])
-                        kp_bawah[k2] = dict(kp_bawah[k2], jenis="bawah")
-                        for mk in ("target", "mode", "n_pm", "teks_baris", "maju", "maju_hal", "lanjut", "letak"):
-                            kp_bawah[k2].pop(mk, None)
-                        state["pita_moves"].append(kp_bawah)
+                    target_jenis = "atas" if pt["letak"] == "atas" else "bawah"
+                    if _bisa_apung_objek(k2, target_jenis):
+                        state["pita_moves"].append(_kp_ubah_jenis(k2, target_jenis))
                     if (k2 in state["kp"] and state["kp"][k2].get("jenis") in ("tempat", "geser")
                             and body_dasar[slice(*blok_objek(body_dasar, k2))].startswith("#tabel(")):
                         y_mulai_pt = 100.0
@@ -6414,7 +6760,11 @@ def pilih_kandidat(body_dasar, body_path, workdir, keputusan, kandidat, laporan,
                                                mode=info_pita[0], n_pm=info_pita[1],
                                                teks_baris=info_pita[2])
                             state["pita_moves"].append(kp_pita)
-            if terbaik is state and not u["lulus"] and len(u["masalah"]) <= 3 and (len(u["masalah"]) < prev_best_cnt or state["score"][0] < prev_best_keras):
+            isu_now = _isu_struktural(u)
+            if not u["lulus"] and (
+                    (terbaik is state and len(u["masalah"]) <= 3
+                     and (len(u["masalah"]) < prev_best_cnt or state["score"][0] < prev_best_keras))
+                    or (isu_now <= 2 and isu_now < prev_min_isu)):
                 break
         if terbaik and terbaik["u"]["lulus"]:
             kanan_terbaik = sum(1 for x in terbaik["u"]["kolom"]
@@ -6437,12 +6787,30 @@ def pilih_kandidat(body_dasar, body_path, workdir, keputusan, kandidat, laporan,
                 parents = [near_1[0]] + rest[:lebar - 1]
             elif near_1:
                 parents[-1] = near_1[0]
-            elif len(parents[0]["u"]["masalah"]) > 1:
-                hdrs = {p["header"] for p in parents}
-                if len(hdrs) == 1:
-                    alt = next((p for p in unexp[lebar:] if p["header"] not in hdrs), None)
-                    if alt is not None:
-                        parents[-1] = alt
+            elif _isu_struktural(parents[0]["u"]) > 1 or len(parents[0]["u"]["masalah"]) > 1:
+                p0_isu = _isu_struktural(parents[0]["u"])
+                p0_hal = parents[0]["u"]["halaman"]
+                parent_ids = {id(p) for p in parents}
+                fewest_cand = [
+                    p for p in unexp
+                    if id(p) not in parent_ids and (
+                        _isu_struktural(p["u"]) < p0_isu
+                        or (p["u"]["halaman"] < p0_hal and _isu_struktural(p["u"]) <= p0_isu)
+                    )
+                ]
+                if fewest_cand:
+                    fewest_cand.sort(key=lambda p: (_isu_struktural(p["u"]), p["u"]["halaman"], p["score"]))
+                    if _isu_struktural(fewest_cand[0]["u"]) <= 2 and _isu_struktural(fewest_cand[0]["u"]) < p0_isu:
+                        rest = [p for p in parents if p is not fewest_cand[0]]
+                        parents = [fewest_cand[0]] + rest[:lebar - 1]
+                    else:
+                        parents[-1] = fewest_cand[0]
+                else:
+                    hdrs = {p["header"] for p in parents}
+                    if len(hdrs) == 1:
+                        alt = next((p for p in unexp[lebar:] if p["header"] not in hdrs), None)
+                        if alt is not None:
+                            parents[-1] = alt
         batches = []
         for parent in parents:
             parent["expanded"] = True
@@ -6469,7 +6837,11 @@ def pilih_kandidat(body_dasar, body_path, workdir, keputusan, kandidat, laporan,
                 by_k = size_by_k if ukuran else place_by_k
                 by_k.setdefault(k_ubah, []).append(
                     node(kp2, header, cuts, "ukuran" if ukuran else "posisi", akhir))
-            size_moves = sela_kandidat(list(size_by_k.values()), kuota)
+            size_lists = list(size_by_k.values())
+            if len(size_lists) > 1:
+                size_moves = sela_kandidat([size_lists[0], sela_kandidat(size_lists[1:], kuota)], kuota + 4)
+            else:
+                size_moves = sela_kandidat(size_lists, kuota)
             pita_nodes = [node(kp_p, header, cuts, "posisi", akhir)
                           for kp_p in parent.get("pita_moves", [])]
             place_lists = list(place_by_k.values())
@@ -6484,19 +6856,21 @@ def pilih_kandidat(body_dasar, body_path, workdir, keputusan, kandidat, laporan,
                     and (any(x["hal"] == h_akhir and not kolom_sah(x, h_akhir) for x in parent["u"]["kolom"])
                          or any(t["hal"] == h_akhir for t in parent["u"]["tunggal"]))):
                 header_moves.insert(0, node(kp, header, cuts, "akhir-seimbang", not akhir))
-            kuota_p = kuota + 6 if len(parent["u"]["masalah"]) <= 2 else kuota
-            op_lists = (
-                [cut_moves, tarik_moves, place_moves, size_moves, header_moves]
-                if len(parent["u"]["masalah"]) == 1 and (cut_moves or tarik_moves)
-                else [header_moves, size_moves, place_moves, cut_moves, tarik_moves]
-            )
+            p_isu = _isu_struktural(parent["u"])
+            kuota_p = kuota + 6 if p_isu <= 2 else kuota
+            if p_isu == 1 and (cut_moves or tarik_moves or size_moves):
+                op_lists = [cut_moves, tarik_moves, size_moves, place_moves, header_moves]
+            elif pita_nodes:
+                op_lists = [place_moves, size_moves, cut_moves, tarik_moves, header_moves]
+            else:
+                op_lists = [header_moves, size_moves, place_moves, cut_moves, tarik_moves]
             batches.append(sela_kandidat(op_lists, kuota_p))
         if len(batches) > 1 and (
                 parents[0]["score"] < parents[1]["score"]
                 or len(parents[0]["u"]["masalah"]) < len(parents[1]["u"]["masalah"])
                 or (terbaik and parents[0]["u"]["masalah"] != terbaik["u"]["masalah"]
                     and parents[1]["u"]["masalah"] == terbaik["u"]["masalah"])):
-            prio_n = len(batches[0]) if len(parents[0]["u"]["masalah"]) <= 2 else 10
+            prio_n = len(batches[0]) if _isu_struktural(parents[0]["u"]) <= 2 else 10
             prio = batches[0][:min(prio_n, kuota * lebar)]
             sisa = kuota * lebar - len(prio)
             frontier = prio + (sela_kandidat([batches[0][prio_n:]] + batches[1:], sisa) if sisa > 0 else [])

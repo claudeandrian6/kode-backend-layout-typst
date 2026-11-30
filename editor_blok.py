@@ -42,6 +42,7 @@ except ImportError:  # pragma: no cover - platform non-POSIX
 BASE = os.path.dirname(os.path.abspath(__file__))
 KERJA = os.path.join(BASE, "kerja")
 NAMA_DOKUMEN = "dokumen.json"
+UI_TEXT_VERSI = 2
 FOLDER_RIWAYAT = "history"
 FOLDER_SVG = "_svg"
 FOLDER_QA = "_editor_qa.json"
@@ -133,6 +134,38 @@ def cari_penutup(s, i, buka, tutup):
     """Indeks penutup yang berpasangan dengan pembuka di s[i]; -1 bila tidak ada."""
     if i < 0 or i >= len(s) or s[i] != buka:
         return -1
+    if buka == "[" and tutup == "]":
+        kedalaman = 1
+        j = i + 1
+        n = len(s)
+        while j < n:
+            c = s[j]
+            if c == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if c == "#":
+                m_call = re.match(r"#[A-Za-z_][\w-]*(?:\.[A-Za-z_][\w-]*)*\(", s[j:])
+                if m_call:
+                    kt = cari_penutup(s, j + m_call.end() - 1, "(", ")")
+                    if kt > 0:
+                        j = kt + 1
+                        continue
+            if s.startswith("//", j) and (j == 0 or s[j - 1].isspace()):
+                k = s.find("\n", j)
+                j = n if k < 0 else k
+                continue
+            if s.startswith("/*", j):
+                k = s.find("*/", j + 2)
+                j = n if k < 0 else k + 1
+                continue
+            if c == "[":
+                kedalaman += 1
+            elif c == "]":
+                kedalaman -= 1
+                if kedalaman == 0:
+                    return j
+            j += 1
+        return -1
     kedalaman = 0
     j = i
     dalam_teks = False
@@ -150,6 +183,14 @@ def cari_penutup(s, i, buka, tutup):
             continue
         if c == '"':
             dalam_teks = True
+        elif c == "\\" and j + 1 < len(s):
+            j += 2
+            continue
+        elif c == "[":
+            kt = cari_penutup(s, j, "[", "]")
+            if kt > 0:
+                j = kt + 1
+                continue
         elif s.startswith("//", j):
             k = s.find("\n", j)
             j = len(s) if k < 0 else k
@@ -188,7 +229,16 @@ def potong_atas(s, pemisah=","):
             continue
         if c == '"':
             dalam_teks = True
-        elif c in "([{":
+        elif c == "\\" and j + 1 < len(s):
+            j += 2
+            continue
+        elif c == "[":
+            kt = cari_penutup(s, j, "[", "]")
+            if kt > 0:
+                j = kt + 1
+                continue
+            tumpuk.append(c)
+        elif c in "({":
             tumpuk.append(c)
         elif c in ")]}":
             if tumpuk and tumpuk[-1] == pasangan[c]:
@@ -374,21 +424,46 @@ def _lepas_injeksi_inline(s):
     return s
 
 
+_TYPST_ESCAPE_CHARS = set(r"""\#*_[]{}()$<>=@'"~^`/+.,:;!&|%-""")
+
+
 def _urai_perintah_typst(s):
     """Ubah markup inline Typst hasil pandoc menjadi markup ringan untuk UI."""
     # perintah berisi satu isi bracket: #emph[...] #strong[...] #super[...] #sub[...] dst.
     peta = {"emph": "_", "strong": "*", "super": "^", "sub": "~", "smallcaps": ""}
     keluar = []
     i = 0
-    while i < len(s):
-        # escape pasangan (mis. \' atau \$) dan rumus $...$ disalin apa adanya
-        if s[i] == "\\" and i + 1 < len(s):
-            keluar.append(s[i:i + 2])
-            i += 2
-            continue
+    n = len(s)
+    while i < n:
+        # escape Typst (termasuk \=, \/, \u{...}, dan escape spasi)
+        if s[i] == "\\":
+            if i + 2 < n and s[i + 1:i + 3] == "u{":
+                m_u = re.match(r"\\u\{([0-9A-Fa-f]{1,6})\}", s[i:])
+                if m_u:
+                    cp = int(m_u.group(1), 16)
+                    keluar.append(" " if cp == 0xA0 else chr(cp))
+                    i += m_u.end()
+                    continue
+            if i + 1 < n:
+                nxt = s[i + 1]
+                if nxt in _TYPST_ESCAPE_CHARS:
+                    keluar.append(nxt)
+                    i += 2
+                    continue
+                if nxt in (" ", "\t", "\n"):
+                    keluar.append(" ")
+                    i += 2
+                    continue
         if s[i] == "$":
-            j = s.find("$", i + 1)
-            if j > 0:
+            j = i + 1
+            while j < n:
+                if s[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if s[j] == "$":
+                    break
+                j += 1
+            if j < n and s[j] == "$":
                 keluar.append(s[i:j + 1])
                 i = j + 1
                 continue
@@ -405,6 +480,8 @@ def _urai_perintah_typst(s):
                     tanda = peta[perintah]
                     keluar.append(tanda + isi + (tanda if tanda else ""))
                 i = akhir + 1
+                if i < n and s[i] == ";":
+                    i += 1
                 continue
         m = re.match(r'#link\("([^"]*)"\)\[', s[i:])
         if m:
@@ -414,13 +491,15 @@ def _urai_perintah_typst(s):
                 isi = _urai_perintah_typst(s[awal + 1:akhir])
                 keluar.append("[%s](%s)" % (isi, m.group(1)))
                 i = akhir + 1
+                if i < n and s[i] == ";":
+                    i += 1
                 continue
-        m = re.match(r"#(?:linebreak\([^)]*\)|parbreak\(\))", s[i:])
+        m = re.match(r"#(?:linebreak\([^)]*\)|parbreak\(\));?", s[i:])
         if m:
             keluar.append(" ")
             i += m.end()
             continue
-        m = re.match(r"#(?:h|v)\([^)]*\)", s[i:])
+        m = re.match(r"#(?:h|v)\([^)]*\);?", s[i:])
         if m:
             i += m.end()
             continue
@@ -431,13 +510,12 @@ def _urai_perintah_typst(s):
             if akhir > 0:
                 keluar.append(s[awal + 1:akhir])
                 i = akhir + 1
+                if i < n and s[i] == ";":
+                    i += 1
                 continue
         keluar.append(s[i])
         i += 1
     hasil = "".join(keluar)
-    # escape Typst -> teks biasa
-    hasil = re.sub(r"\\([\\#*_\[\]{}()\$<>@'\"~^/])", r"\1", hasil)
-    hasil = hasil.replace("\\-", "-").replace("\\,", ",")
     hasil = re.sub(r"[ \t]+", " ", hasil)
     return hasil.strip()
 
@@ -457,9 +535,9 @@ _RE_UI = re.compile(
 def _escape_typst_teks(s):
     keluar = []
     for c in s:
-        # Kurung ikut di-escape: teks UI seperti "_22_(2)" menghasilkan
-        # "#emph[22](2)" yang dibaca Typst sebagai pemanggilan fungsi.
-        if c in "\\#*_[]$<>@'\"~^`()":
+        # Kurung dan operator markup ikut di-escape agar teks editan (mis. m = 90.00,
+        # _22_(2), https://..., {x}) tidak dibaca sebagai sintaks Typst.
+        if c in "\\#*_[]{}()$<>@'\"~^`=/+":
             keluar.append("\\" + c)
         else:
             keluar.append(c)
@@ -493,7 +571,8 @@ def typst_dari_teks_ui(teks):
             hasil.append("$" + m.group("math") + "$")
         pos = m.end()
     hasil.append(_escape_typst_teks(teks[pos:]))
-    return "".join(hasil)
+    out = "".join(hasil)
+    return re.sub(r"^-(?=\s)", r"\\-", out)
 
 
 def label_dari_caption(caption, cadangan=""):
@@ -504,6 +583,29 @@ def label_dari_caption(caption, cadangan=""):
         label = re.sub(r"^Fig\.?\s+", "Figure ", label, flags=re.I)
         return label + ".", m.group(2).strip()
     return cadangan, (caption or "").strip()
+
+
+def _caption_ui_dari_raw(caption_raw, label_raw=""):
+    """Urai label + isi caption objek Typst menjadi teks UI bersih tanpa escape."""
+    label_ui = teks_ui_dari_typst(label_raw or "")
+    caption_ui = teks_ui_dari_typst(caption_raw or "")
+    label, isi = label_dari_caption(caption_ui, label_ui)
+    return (label + (" " + isi if isi else "")).strip()
+
+
+def _label_isi_typst_objek(blok, style):
+    """Kembalikan (label_typst, isi_typst); pertahankan sumber Typst bila caption tidak diedit."""
+    cap_now = (style.get("caption") or "").strip()
+    raw_lbl = blok.get("label_raw")
+    raw_cap = blok.get("caption_raw")
+    if (raw_lbl is not None or raw_cap is not None) and cap_now == _caption_ui_dari_raw(raw_cap or "", raw_lbl or ""):
+        return (raw_lbl or ""), (raw_cap or "")
+    label, isi = label_dari_caption(cap_now, "")
+    if not label:
+        label = teks_ui_dari_typst(raw_lbl or "")
+    if label and not label.endswith("."):
+        label += "."
+    return _escape_typst_teks(label), typst_dari_teks_ui(isi)
 
 
 def angka_objek_dari_label(label):
@@ -1279,8 +1381,7 @@ def blok_dari_parse(parsed, lama=None):
             blok["hapus_lanjutan"] = b["hapus_lanjutan"]
         if j == "figure":
             style = gaya_gambar_bawaan()
-            label, isi = label_dari_caption(b.get("caption_raw", ""), b.get("label_raw", ""))
-            style["caption"] = (label + (" " + isi if isi else "")).strip()
+            style["caption"] = _caption_ui_dari_raw(b.get("caption_raw", ""), b.get("label_raw", ""))
             style["width_pct"] = round(angka(b.get("panggil", {}).get("args", {}).get("skala", "1")) * 100, 1)
             style["span"] = "page" if b.get("penuh") else "column"
             kp = b.get("panggil", {}).get("args", {}).get("keputusan", '"tempat"').strip('"')
@@ -1324,8 +1425,7 @@ def blok_dari_parse(parsed, lama=None):
             blok["style"] = normal_gaya("figure", style)
         elif j == "table":
             style = gaya_tabel_bawaan()
-            label, isi = label_dari_caption(b.get("caption_raw", ""), b.get("label_raw", ""))
-            style["caption"] = (label + (" " + isi if isi else "")).strip()
+            style["caption"] = _caption_ui_dari_raw(b.get("caption_raw", ""), b.get("label_raw", ""))
             style["span"] = "page" if b.get("penuh") else "column"
             style["font_size"] = UKURAN_TABEL_BAWAAN
             crop_args = _crop_dari_args(b.get("panggil", {}).get("args"))
@@ -1438,12 +1538,36 @@ def blok_dari_parse(parsed, lama=None):
     return hasil
 
 
+def _segarkan_teks_ui_dok(dok):
+    """Segarkan field teks UI pada dokumen.json lama yang masih menyimpan escape Typst."""
+    for b in dok.get("blocks", []):
+        jenis = b.get("jenis")
+        if jenis == "meta":
+            continue
+        if jenis in ("figure", "table"):
+            st = b.setdefault("style", {})
+            if b.get("caption_raw") or b.get("label_raw"):
+                cap_clean = _caption_ui_dari_raw(b.get("caption_raw", ""), b.get("label_raw", ""))
+            else:
+                cap_clean = teks_ui_dari_typst(st.get("caption") or b.get("text") or "")
+            st["caption"] = cap_clean
+            b["text"] = cap_clean
+            if jenis == "table" and b.get("table_body"):
+                b["cells"] = [{"r": s["r"], "c": s["c"], "text": teks_ui_dari_typst(s["content"]),
+                               "header": s.get("header", False), "span_r": s.get("span_r", 1),
+                               "span_c": s.get("span_c", 1)} for s in sel_table(b["table_body"])]
+        else:
+            b["text"] = teks_ui_dari_typst(b.get("content", ""))
+    dok["ui_text_versi"] = UI_TEXT_VERSI
+    return dok
+
+
 def migrasi(folder, lama=None):
     body = baca_teks(os.path.join(folder, "body.typ"))
     meta = baca_json(os.path.join(folder, "meta.json"), {}) or {}
     parsed = parse_body(body)
     blok = _blok_meta(meta) + blok_dari_parse(parsed, lama)
-    dok = {"versi": 3, "artikel": os.path.basename(folder), "dibuat": sekarang(),
+    dok = {"versi": 3, "ui_text_versi": UI_TEXT_VERSI, "artikel": os.path.basename(folder), "dibuat": sekarang(),
            "body_hash": hash_teks(body), "blocks": blok}
     return dok, body, meta
 
@@ -1468,13 +1592,18 @@ def muat_dokumen(folder, tulis=True):
     meta = baca_json(os.path.join(folder, "meta.json"), {}) or {}
     lama = baca_json(path)
     if lama and lama.get("versi") == 3 and lama.get("body_hash") == hash_teks(body):
+        berubah_cache = False
         blok = lama.get("blocks", [])
         punya_meta = {b.get("meta_key") for b in blok if b.get("jenis") == "meta"}
         if set(ID_META) - punya_meta:
             blok = _blok_meta(meta) + [b for b in blok if b.get("jenis") != "meta"]
             lama["blocks"] = blok
-            if tulis:
-                tulis_json(path, lama)
+            berubah_cache = True
+        if lama.get("ui_text_versi") != UI_TEXT_VERSI:
+            _segarkan_teks_ui_dok(lama)
+            berubah_cache = True
+        if berubah_cache and tulis:
+            tulis_json(path, lama)
         return lama
     dok, _, _ = migrasi(folder, lama)
     if tulis:
@@ -1570,11 +1699,7 @@ def render_gambar(blok):
             bagian.append("%s: %s" % (label_arg, nilai))
     if _arg_raw(blok, "di-tempat").strip() == "true":
         bagian.append("di-tempat: true")
-    label, isi = label_dari_caption(style.get("caption", ""), "")
-    if not label:
-        label = blok.get("label_raw", "") or ""
-    if label and not label.endswith("."):
-        label += "."
+    label_t, isi_t = _label_isi_typst_objek(blok, style)
     bagian.append("penuh: %s" % ("true" if style.get("span") == "page" else "false"))
     keputusan = {"auto": "tempat", "top": "atas", "bottom": "bawah",
                  "none": "tempat", "float": "apung"}.get(style.get("placement"), "tempat")
@@ -1586,8 +1711,8 @@ def render_gambar(blok):
     pot = _fmt_potong(style)
     if pot:
         bagian.append(pot)
-    bagian.append("label: [%s]" % _escape_typst_teks(label))
-    bagian.append("isi: [%s]" % typst_dari_teks_ui(isi))
+    bagian.append("label: [%s]" % label_t)
+    bagian.append("isi: [%s]" % isi_t)
     fx = angka(style.get("freeze_x"))
     fy = angka(style.get("freeze_y"))
     slot_h = angka(style.get("freeze_slot_h"))
@@ -1611,13 +1736,7 @@ def render_tabel(blok, table_body, multi_seg_ids=None):
     src = blok.get("src", {})
     fungsi = (src.get("fungsi") or "tabel").lstrip("#").rstrip("(")
     args = src.get("args", {})
-    label, isi = label_dari_caption(style.get("caption", ""), "")
-    if not label:
-        label = blok.get("label_raw", "") or ""
-    if label and not label.endswith("."):
-        label += "."
-    label_t = _escape_typst_teks(label)
-    isi_t = typst_dari_teks_ui(isi)
+    label_t, isi_t = _label_isi_typst_objek(blok, style)
     penuh = "true" if style.get("span") == "page" else "false"
     kepala = args.get("kepala", "1") or "1"
     bagian = []
