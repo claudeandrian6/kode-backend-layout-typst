@@ -1035,13 +1035,15 @@
   DI-RUMUS-NOMOR.update(false)
 }
 
-// FIX-RUMUS-TEKS: persamaan yang diketik sebagai teks: tegak, rata kiri dengan indent menggantung,
-// tidak diregangkan; jarak atas/bawah satu baris agar tetap di grid 11 pt.
+// FIX-RUMUS-TEKS: persamaan yang diketik sebagai teks: miring (italic), rata kiri tanpa indent
+// baris pertama (indent menggantung 25pt untuk lanjutan), tidak terpecah antar kolom,
+// jarak atas/bawah 11 pt agar tetap di grid 11 pt.
 #let rumus-teks(isi) = {
   v(11pt, weak: true)
-  block(above: 0pt, below: 0pt, inset: (left: 12.5pt), {
+  block(above: 0pt, below: 0pt, breakable: false, {
     set par(justify: false, first-line-indent: 0pt, hanging-indent: 25pt)
-    set text(style: "normal")
+    set text(style: "italic")
+    show emph: it => text(style: "italic", it.body)
     isi
   })
   v(11pt, weak: true)

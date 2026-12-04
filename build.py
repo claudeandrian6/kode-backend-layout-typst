@@ -587,15 +587,28 @@ def _pisah_nomor_dalam_tex(tex):
 
 def rumus_teks(t):
     """FIX-RUMUS-TEKS: persamaan yang diketik sebagai teks biasa (mis. model regresi
-    "ln_y = b0 + b1x1 + ... + e") -> True. Sisi kiri pendek, banyak operator, bukan kalimat."""
+    "ln_y = b0 + b1x1 + ... + e", "Yit = α + β1Xit + ε", "FV = (MVE + Debt) / TA") -> True."""
     t = t.strip()
     m = re.match(r"^(\S[^=]{0,40}?)\s?=\s?\S", t)
     if not m or len(t) > 900 or re.search(r"[a-z]{3,}\.\s+[A-Z]", t):
         return False
-    operator = len(re.findall(r"\s[+\-−×·]\s|[+−]", t))
+    lhs = m.group(1).strip()
+    if ":" in lhs or lhs.endswith((",", ";", ".")):
+        return False
+    if re.match(r"^(?:Table|Tabel|Figure|Fig\.?|Gambar|Note|Notes|Source|Sumber|Hypothesis|Hipotesis|H\d)\b", lhs, re.I):
+        return False
+    if re.search(r"\b(the|and|of|is|are|was|were|with|from|that|this|where|yang|dan|adalah|dengan|dari|untuk)\b", t, re.I):
+        return False
+    operator = len(re.findall(r"\s[+\-−×·/÷*]\s|[+−×÷√∑∫]", t))
     kata = re.findall(r"[A-Za-z]{4,}", t)
-    return operator >= 3 and len(re.findall(r"\b(the|and|of|is|are|yang|dan|adalah)\b", t)) == 0 \
-        and len(kata) < 4 * operator + 4
+    if operator >= 3 and len(kata) < 4 * operator + 4:
+        return True
+    if operator >= 1 and len(t) <= 200 and len(lhs.split()) <= 3:
+        ada_simbol = bool(re.search(r"[α-ωΑ-Ω∈∑∫√≤≥≈≠±×÷²³⁰¹⁴⁵⁶⁷⁸⁹ᵢⱼₘₖ]", t))
+        ada_rasio = bool(re.search(r"[A-Za-z0-9)\]]\s*[/×*÷]\s*[A-Za-z0-9(\[]", t[m.end() - 1:]))
+        if (ada_simbol and len(kata) <= 6) or (operator >= 2 and len(kata) <= 4) or (ada_rasio and len(kata) <= 4):
+            return True
+    return False
 
 
 def rumus_bernomor(inl):
@@ -976,7 +989,7 @@ def _validasi_math_typst(body, workdir, laporan=None):
             pm_pfx = m_pre_nom.group(1) or ""
             nom = m_pre_nom.group(2)
             pe_sfx = m_post_nom.group(1) or ""
-            rep = f'#rumus-teks[{pm_pfx}#text(style: "italic")[{teks_aman}]#h(1fr);{nom}{pe_sfx}]'
+            rep = f'#rumus-teks[{pm_pfx}#text(style: "italic")[{teks_aman}]#h(1fr);#text(style: "normal")[{nom}]{pe_sfx}]'
             body = body[:awal_baris] + rep + body[akhir_baris:]
             continue
         # Kasus B: rumus display berdiri sendiri pada satu baris
@@ -2054,6 +2067,65 @@ def ubah_isi(blocks, workdir, laporan, di_tempat=False):
             if it.get("blok") and it["blok"].get("t") in ("Para", "Plain"):
                 it["blok"]["c"] = inl_baru
 
+    # FIX-JUDUL-OBJEK: judul bab/sub-bab tidak boleh terpisah dari paragraf isinya oleh objek lebar
+    # (tabel/gambar) yang memutus #kolom[...] tepat sesudah judul.
+    # - Objek yang sudah dirujuk pada paragraf sebelum judul ditempatkan sebelum judul.
+    # - Objek yang belum dirujuk digeser ke sesudah paragraf isi pertama di bawah judul.
+    items = [it for it in items if it["jenis"] != "terpakai"]
+    JENIS_JUDUL = ("bagian", "sub", "subsub", "subsubsub")
+    JENIS_OBJEK = ("tabel", "gambar")
+    JENIS_ISI = ("para", "daftar", "wawancara", "berlabel", "rumus", "rumus_teks")
+
+    def _objek_sudah_dirujuk(obj, teks_sebelum):
+        ket = obj.get("ket")
+        if not ket:
+            return False
+        m = RE_KETERANGAN.match(ket["teks"].strip()) or RE_KET_LEMAH.match(ket["teks"].strip())
+        if not m:
+            return False
+        m_lbl = re.match(r"^(Table|Tabel|Figure|Fig\.?|Gambar)\s+(\d+)", m.group(1), re.I)
+        if not m_lbl:
+            return False
+        kata, angka = m_lbl.group(1), m_lbl.group(2)
+        if kata.lower().startswith("tab"):
+            pola = rf"\b(?:Table|Tables|Tabel)\s+{angka}\b"
+        else:
+            pola = rf"\b(?:Figure|Figures|Fig\.?|Gambar)\s+{angka}\b"
+        return bool(re.search(pola, teks_sebelum, re.I))
+
+    reordered = []
+    i_ord = 0
+    while i_ord < len(items):
+        if items[i_ord]["jenis"] in JENIS_JUDUL:
+            i_obj = i_ord
+            while i_obj < len(items) and items[i_obj]["jenis"] in JENIS_JUDUL:
+                i_obj += 1
+            i_after = i_obj
+            while i_after < len(items) and items[i_after]["jenis"] in JENIS_OBJEK:
+                i_after += 1
+            if i_after > i_obj and i_after < len(items) and items[i_after]["jenis"] in JENIS_ISI:
+                heading_grp = items[i_ord:i_obj]
+                obj_grp = items[i_obj:i_after]
+                first_body = items[i_after]
+                teks_sbl = " ".join(
+                    stringify(x.get("inl") or [])
+                    for x in reordered
+                    if x["jenis"] in JENIS_ISI and x.get("inl")
+                )
+                o_sbl = []
+                for ob in obj_grp:
+                    if _objek_sudah_dirujuk(ob, teks_sbl):
+                        o_sbl.append(ob)
+                    else:
+                        break
+                o_ssd = obj_grp[len(o_sbl):]
+                reordered.extend(o_sbl + heading_grp + [first_body] + o_ssd)
+                i_ord = i_after + 1
+                continue
+        reordered.append(items[i_ord])
+        i_ord += 1
+    items = reordered
+
     # --- Tahap 3: keluarkan blok ---
     # FIX-DI-TEMPAT: objek lebar memutus #kolom[...] agar tetap di posisi naskah
     out = [raw_b("#kolom[")] if di_tempat else []
@@ -2364,7 +2436,7 @@ def ubah_isi(blocks, workdir, laporan, di_tempat=False):
                 tanda = n_pm
             elif t == "Plain" and blk["c"] and blk["c"][0].get("t") == "RawInline":
                 kepala = blk["c"][0]["c"][1]
-                if kepala.startswith(("#butir(", "#referensi[", "#wawancara[", "#label-gantung(")):
+                if kepala.startswith(("#butir(", "#referensi[", "#wawancara[", "#label-gantung(", "#rumus-teks[")):
                     n_pm += 1
                     blk["c"] = [blk["c"][0], raw_i("#pm({});".format(n_pm))] + blk["c"][1:]
                     tanda = n_pm
@@ -5589,7 +5661,7 @@ def terapkan_potong(t, spec):
         return tarik_kata_paragraf(t, spec[1], spec[2], spec[3])
     if spec[0] == "belah":
         return potong_paragraf(t, spec[1], spec[2])
-    m = re.search(r"^(?:=+ |#referensi\[|#wawancara\[)?#pm\({}\);".format(spec[1]), t, flags=re.M)
+    m = re.search(r"^(?:=+ |#referensi\[|#wawancara\[|#rumus-teks\[)?#pm\({}\);".format(spec[1]), t, flags=re.M)
     if not m:
         return None
     return t[:m.start()] + "#colbreak()\n\n" + t[m.start():]
@@ -7028,6 +7100,17 @@ def spesifikasi_potong_layout(teks, pdf, pos, u, teks_dasar=None):
         for h in (p - 1, p):
             if h >= 1 and h not in halaman_urut:
                 halaman_urut.append(h)
+    sudah_potong = set()
+    for t_j in u["tunggal"]:
+        if t_j.get("jenis") == "judul" and t_j.get("pm"):
+            m_h = re.search(r"^=+\s+#pm\({}\);".format(t_j["pm"]), teks, re.M)
+            if m_h:
+                pos_j = _mundur_sebelum_judul(teks, m_h.start())
+                m_awal = re.match(r"^=+\s+#pm\((\d+)\);", teks[pos_j:])
+                n_awal = int(m_awal.group(1)) if m_awal else t_j["pm"]
+                if n_awal not in sudah_potong:
+                    sudah_potong.add(n_awal)
+                    yield ("putus", n_awal)
     for m in (1, 2, 3, 4):
         for h in halaman_urut:
             for kol in (0, 1):

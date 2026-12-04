@@ -2280,7 +2280,7 @@ class LayoutFixesTest(unittest.TestCase):
             fixed_body = engine._validasi_math_typst(body, td, lap)
             self.assertIn("#pm(2);$ E = m c^2 $#pe(2)", fixed_body)
             self.assertIn('#rumus-teks[#pm(26);#text(style: "italic")[', fixed_body)
-            self.assertIn('#h(1fr);(4)#pe(27)]', fixed_body)
+            self.assertIn('#h(1fr);#text(style: "normal")[(4)]#pe(27)]', fixed_body)
             self.assertIn(r"\$100", fixed_body)
             self.assertEqual(len(lap["peringatan"]), 3, lap["peringatan"])
 
@@ -2348,6 +2348,189 @@ class LayoutFixesTest(unittest.TestCase):
             narr_line = next(((y, t) for y, t, _ in all_lines if t.startswith("First narrative")), None)
             self.assertIsNotNone(narr_line)
             mod = (fb_line[0] - narr_line[0]) % 11.0
+            self.assertLess(min(mod, 11.0 - mod), 0.25)
+
+    def test_heading_before_cited_and_uncited_objects_reordered_to_prevent_orphan_heading(self):
+        def mk_para(text, bold=False):
+            inls = [{"t": "Str", "c": text}]
+            return {"t": "Para", "c": [{"t": "Strong", "c": inls}] if bold else inls}
+
+        def mk_table(cols=5):
+            row = [[["", [], []], {"t": "AlignDefault"}, 1, 1, [{"t": "Plain", "c": [{"t": "Str", "c": "V"}]}]] for _ in range(cols)]
+            hdr = [[["", [], []], {"t": "AlignDefault"}, 1, 1, [{"t": "Plain", "c": [{"t": "Str", "c": "ColColCol"}]}]] for _ in range(cols)]
+            return {
+                "t": "Table",
+                "c": [
+                    ["", [], []],
+                    [None, []],
+                    [[{"t": "AlignDefault"}, {"t": "ColWidthDefault"}] for _ in range(cols)],
+                    [["", [], []], [[["", [], []], hdr]]],
+                    [[["", [], []], 0, [], [[["", [], []], row]]]],
+                    [["", [], []], []],
+                ],
+            }
+
+        # Case A (Article 517 pattern): cited tables right after sub-heading move BEFORE sub-heading
+        blks_a = [
+            mk_para("INTRODUCTION", bold=True),
+            mk_para("Descriptive Statistics", bold=True),
+            mk_para("Table 1 reports descriptive statistics of the variables."),
+            mk_para("Correlation Analysis", bold=True),
+            mk_para("Table 2 presents the correlation matrix among variables."),
+            mk_para("Result Estimation", bold=True),
+            mk_para("Table 1. Descriptive statistics", bold=True),
+            mk_table(5),
+            mk_para("Table 2. Correlation matrix", bold=True),
+            mk_table(5),
+            mk_para("Table 3 reports the results of moderation analysis."),
+        ]
+        # Case B (Uncited table after heading): uncited table moves AFTER first body paragraph
+        blks_b = [
+            mk_para("RESULTS", bold=True),
+            mk_para("Table 1. Uncited summary", bold=True),
+            mk_table(5),
+            mk_para("As shown in the results above, the coefficient is positive."),
+        ]
+        # Case C (Section with ONLY a table and no body paragraph before next heading): keep inside section
+        blks_c = [
+            mk_para("DATA", bold=True),
+            mk_para("Table 1. Standalone dataset", bold=True),
+            mk_table(5),
+            mk_para("CONCLUSION", bold=True),
+            mk_para("Concluding paragraph text."),
+        ]
+
+        old_garis = list(engine.GARIS_TABEL)
+        engine.GARIS_TABEL[:] = [True] * 10
+        try:
+            with tempfile.TemporaryDirectory(dir=BASE, prefix="test-hdg-obj-") as td:
+                out_a, _ = engine.ubah_isi(blks_a, td, {"masalah": [], "peringatan": []}, di_tempat=True)
+                out_b, _ = engine.ubah_isi(blks_b, td, {"masalah": [], "peringatan": []}, di_tempat=True)
+                out_c, _ = engine.ubah_isi(blks_c, td, {"masalah": [], "peringatan": []}, di_tempat=True)
+        finally:
+            engine.GARIS_TABEL[:] = old_garis
+
+        ser_a = "\n".join(engine.stringify(b) for b in out_a)
+        self.assertLess(ser_a.index("Table 1."), ser_a.index("Result Estimation"))
+        self.assertLess(ser_a.index("Table 2."), ser_a.index("Result Estimation"))
+        self.assertLess(ser_a.index("Result Estimation"), ser_a.index("Table 3 reports"))
+        # Result Estimation must NOT have an intervening `#tabel` before `Table 3 reports`
+        seg_after_re = ser_a[ser_a.index("Result Estimation"):ser_a.index("Table 3 reports")]
+        self.assertNotIn("#tabel(", seg_after_re)
+
+        ser_b = "\n".join(engine.stringify(b) for b in out_b)
+        self.assertLess(ser_b.index("RESULTS"), ser_b.index("As shown in the results"))
+        self.assertLess(ser_b.index("As shown in the results"), ser_b.index("Table 1."))
+
+        ser_c = "\n".join(engine.stringify(b) for b in out_c)
+        self.assertLess(ser_c.index("DATA"), ser_c.index("Table 1."))
+        self.assertLess(ser_c.index("Table 1."), ser_c.index("CONCLUSION"))
+
+    def test_rumus_teks_detection_and_italic_no_indent_grid_rendering(self):
+        import shutil
+
+        # Positive cases
+        self.assertTrue(engine.rumus_teks("FVit = α + β1SPit + β2PROPit + β3SIZEit + β4AGEit + ε"))
+        self.assertTrue(engine.rumus_teks("FVit = α + β5SPit + β6PROPit + β7SP.PROPit + β8SIZEit + β9AGEit + ε"))
+        self.assertTrue(engine.rumus_teks("Yit = α + β1Xit + ε"))
+        self.assertTrue(engine.rumus_teks("FV = (MVE + Debt) / TA"))
+        # Guard false positives
+        for bad in (
+            "n = 55",
+            "p = 0.001",
+            "H1: X = a + b + c",
+            "where x = a + b is defined",
+            "Table 1 = Summary + Data + Notes",
+        ):
+            self.assertFalse(engine.rumus_teks(bad), f"False positive for: {bad}")
+
+        # End-to-end compile with Pandoc Typst output for Article 517 plain-text + Subscript AST
+        eq_ast = {
+            "pandoc-api-version": [1, 23, 1],
+            "meta": {},
+            "blocks": [
+                {"t": "Para", "c": [
+                    {"t": "Str", "c": "FV"}, {"t": "Subscript", "c": [{"t": "Str", "c": "it"}]},
+                    {"t": "Space"}, {"t": "Str", "c": "="}, {"t": "Space"}, {"t": "Str", "c": "α"},
+                    {"t": "Space"}, {"t": "Str", "c": "+"}, {"t": "Space"}, {"t": "Str", "c": "β"},
+                    {"t": "Subscript", "c": [{"t": "Str", "c": "1"}]}, {"t": "Str", "c": "SP"},
+                    {"t": "Subscript", "c": [{"t": "Str", "c": "it"}]}, {"t": "Space"},
+                    {"t": "Str", "c": "+"}, {"t": "Space"}, {"t": "Str", "c": "ε"},
+                ]},
+            ],
+        }
+        eq_typ = subprocess.check_output(
+            ["pandoc", "-f", "json", "-t", "typst", "--wrap=none"],
+            input=json.dumps(eq_ast),
+            text=True,
+        ).strip()
+
+        cfg_files = sorted((BASE / "jurnal").glob("*/config.json"))
+        self.assertTrue(cfg_files)
+        cfg = json.loads(cfg_files[0].read_text(encoding="utf-8"))
+        cfg["penempatan_lebar"] = "di-tempat"
+
+        with tempfile.TemporaryDirectory(dir=BASE, prefix="test-rt-italic-") as td:
+            td_path = Path(td)
+            shutil.copy(BASE / "template_jurnal.typ", td_path / "template_jurnal.typ")
+            for k in ("logo_jurnal", "logo_penerbit", "logo_lisensi", "logo_orcid"):
+                v = cfg.get(k)
+                if isinstance(v, str) and v:
+                    src = BASE / v.lstrip("/")
+                    if src.exists():
+                        dst = td_path / v.lstrip("/")
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy(src, dst)
+                        cfg[k] = "/" + v.lstrip("/")
+            (td_path / "cfg.json").write_text(json.dumps(cfg), encoding="utf-8")
+            (td_path / "body.typ").write_text(
+                '#import "template_jurnal.typ": *\n#columns(2)[\n'
+                '= #pm(1);METHOD#pe(1)\n\n'
+                '#pm(2);First narrative line before text equation.#pe(2)\n\n'
+                f'#rumus-teks[#pm(3);{eq_typ}#pe(3)]\n\n'
+                '#pm(4);Second narrative line after text equation.#pe(4)\n]\n',
+                encoding="utf-8",
+            )
+            (td_path / "main.typ").write_text(
+                '#import "template_jurnal.typ": *\n#let cfg = json("cfg.json")\n'
+                '#let meta = (judul: "T", judul_kalimat: "T", sitasi_penulis: "A.", '
+                'penulis: ((nama: "A", afiliasi: "1", koresponden: true, email: "a@b.c"),), '
+                'afiliasi: ("U",), abstrak: "A.", kata_kunci: ("a",), '
+                'terbitan: (volume: 5, nomor: 4, halaman_awal: 794, edisi: "Dec", tahun: 2026), '
+                'riwayat: (diterima: "1 Jan 2026", direvisi: "2 Jan 2026", disetujui: "3 Jan 2026"), doi: "10.0/t")\n'
+                '#show: artikel.with(cfg, meta)\n#include "body.typ"\n',
+                encoding="utf-8",
+            )
+            font_dir = BASE / ("fonts" if (BASE / "fonts").exists() else "font")
+            res = subprocess.run(
+                [engine.TYPST, "compile", "--root", str(td_path), "--font-path", str(font_dir),
+                 str(td_path / "main.typ"), str(td_path / "out.pdf")],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            with fitz.open(td_path / "out.pdf") as doc:
+                lines = [
+                    (
+                        ln["spans"][0]["origin"][1],
+                        ln["bbox"][0],
+                        "".join(s["text"] for s in ln["spans"]).strip(),
+                        [s["flags"] for s in ln["spans"] if s["text"].strip()],
+                    )
+                    for blk in doc[0].get_text("dict")["blocks"]
+                    for ln in blk.get("lines", [])
+                ]
+            eq_line = next((l for l in lines if "FV" in l[2] and "=" in l[2]), None)
+            n1 = next((l for l in lines if l[2].startswith("First narrative")), None)
+            n2 = next((l for l in lines if l[2].startswith("Second narrative")), None)
+            self.assertIsNotNone(eq_line, lines)
+            self.assertIsNotNone(n1)
+            self.assertIsNotNone(n2)
+            # Must be italic (flags & 2) and flush with column left edge (~76.5pt, indent < 2pt)
+            self.assertTrue(all(f & 2 for f in eq_line[3]), eq_line)
+            self.assertLess(abs(eq_line[1] - 76.535), 2.0, eq_line)
+            # Narrative lines remain on 11pt grid
+            mod = (n2[0] - n1[0]) % 11.0
             self.assertLess(min(mod, 11.0 - mod), 0.25)
 
 
