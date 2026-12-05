@@ -2533,6 +2533,299 @@ class LayoutFixesTest(unittest.TestCase):
             mod = (n2[0] - n1[0]) % 11.0
             self.assertLess(min(mod, 11.0 - mod), 0.25)
 
+    def test_calon_objek_ketat_generates_deep_shrink_for_pita_total_page(self):
+        body = (
+            '#kolom[\n#pm(1);Body.#pe(1)\n]\n'
+            '#gambar("media/fig1.png", lebar-word: 412.0pt, di-tempat: true, keputusan: "@K1@", nomor: 1, label: [Figure 1.], isi: [Cap])\n'
+        )
+        kp = {1: {"jenis": "tempat"}}
+        pos = {"objek-info-1": ((1, 466.0), 6, 76.535, 259.9)}
+        u = {
+            "halaman": 17,
+            "kolom": [
+                {"hal": 6, "kol": 0, "kurang": 0.0, "kosong": False, "baris_terlihat": 2},
+                {"hal": 6, "kol": 1, "kurang": 0.0, "kosong": False, "baris_terlihat": 2},
+            ],
+            "tunggal": [],
+            "grid": [],
+            "masalah": [
+                "Halaman 6 hanya berisi 2 baris teks per kolom di sekitar objek (min. 10)",
+                "Pita teks 2 baris hlm fisik 6",
+            ],
+        }
+        orig_awal = engine.HALAMAN_AWAL_CETAK[0]
+        try:
+            engine.HALAMAN_AWAL_CETAK[0] = None
+            with mock.patch.object(engine, "ukuran_gambar", return_value=(442.2, 458.9, 458.9, 1717)):
+                cands = list(engine.calon_objek_ketat(body, kp, pos, u))
+        finally:
+            engine.HALAMAN_AWAL_CETAK[0] = orig_awal
+        scale_cands = [c[1]["skala"] for c in cands if c[1].get("skala") is not None]
+        self.assertTrue(scale_cands, cands)
+        self.assertLessEqual(scale_cands[0], 0.83, scale_cands)
+        self.assertGreaterEqual(scale_cands[0], 0.70, scale_cands)
+        self.assertTrue(any(s <= 0.80 for s in scale_cands), scale_cands)
+
+    def test_pilih_kandidat_pita_total_shrink_or_defer_and_progressive_expansion(self):
+        body_dasar = (
+            '#import "/template_jurnal.typ": *\n'
+            "#kolom[\n#pm(1);Text before.#pe(1)\n]\n"
+            '#gambar("fig1.png", lebar-word: 412.0pt, penuh: true, di-tempat: true, keputusan: "@K1@", label: [Figure 1.], isi: [Cap 1])\n'
+            "#kolom[\n#pm(2);Text after.#pe(2)\n]\n"
+        )
+        pos_mock = {
+            "pm-1": (1, 1, 76.535, 102.4),
+            "pm-2": (2, 2, 76.535, 102.4),
+            "objek-info-1": ((1, 466.0), 1, 76.535, 259.9),
+        }
+
+        def fake_nilai_pita(teks, body_path, workdir, penuh_obj, skala):
+            Path(body_path).write_text(teks, encoding="utf-8")
+            Path(workdir, "_skala.pdf").write_bytes(b"")
+            solved = ('keputusan: "apung", nomor: 1' in teks) or ("skala: 0.7" in teks) or ("skala: 0.8" in teks)
+            masalah = [] if solved else ["Halaman 1 hanya berisi 2 baris teks per kolom di sekitar objek (min. 10)"]
+            u = {
+                "halaman": 2,
+                "kolom": [
+                    {"hal": 1, "kol": 0, "kurang": 0.0, "akhir_baseline": 760.2, "kosong": False},
+                    {"hal": 1, "kol": 1, "kurang": 0.0, "akhir_baseline": 760.2, "kosong": False},
+                    {"hal": 2, "kol": 0, "kurang": 0.0, "akhir_baseline": 760.2, "kosong": False},
+                    {"hal": 2, "kol": 1, "kurang": 0.0, "akhir_baseline": 760.2, "kosong": False},
+                ],
+                "tunggal": [], "grid": [], "masalah": masalah, "lulus": not masalah,
+            }
+            return 0, {"ketat": u, "teks": teks}, pos_mock
+
+        def fake_pita_total(pdf, pos, penuh, teks=""):
+            t_cur = teks or Path(pdf).with_name("body.typ").read_text(encoding="utf-8")
+            if 'keputusan: "tempat", nomor: 1' in t_cur and "skala:" not in t_cur:
+                return [{"hal": 1, "letak": "total", "baris": 2, "atas": None, "bawah": None, "objek": [1]}]
+            return []
+
+        stat = {"label": ["Figure 1."], "peta_objek": [(1, 1, 2)], "bagian": []}
+        with tempfile.TemporaryDirectory(dir=BASE, prefix="test-pita-total-") as td:
+            (Path(td) / "main.typ").write_text('#show: artikel.with(cfg, meta, header-grid: 0pt)\n', encoding="utf-8")
+            with mock.patch.object(engine, "nilai_tata_letak", side_effect=fake_nilai_pita), \
+                 mock.patch.object(engine, "pita_kecil", side_effect=fake_pita_total), \
+                 mock.patch.object(engine, "qa_tata_letak", side_effect=lambda *a, **k: ([], [], [])), \
+                 mock.patch.object(engine, "spesifikasi_potong_layout", return_value=[]), \
+                 mock.patch.object(engine, "cari_tarik_kata", return_value=[]), \
+                 mock.patch.object(engine, "calon_objek_ketat", return_value=[]), \
+                 mock.patch.object(engine, "halaman_kosong_bawah", return_value=[]), \
+                 mock.patch.object(engine, "halaman_akhir_tipis", return_value=None), \
+                 mock.patch.object(engine, "ukuran_gambar", return_value=(442.2, 458.9, 458.9, 1717)), \
+                 mock.patch.dict(engine.os.environ, {"ALIGN_MAX_EVAL": "10"}):
+                engine.pilih_kandidat(
+                    body_dasar, str(Path(td) / "body.typ"), td, {1: {"jenis": "tempat"}}, [], {}, [], stat
+                )
+        self.assertTrue(stat["alignment_pencarian"]["lulus"], stat["alignment_pencarian"])
+
+        # Progressive expansion test: 13th candidate solves the layout under kuota=4
+        def fake_nilai_prog(teks, body_path, workdir, penuh_obj, skala):
+            Path(body_path).write_text(teks, encoding="utf-8")
+            Path(workdir, "_skala.pdf").write_bytes(b"")
+            solved = "skala: 0.920" in teks
+            masalah = [] if solved else ["Kolom kanan hlm fisik 1: sisa 22.00 pt (maks. 11 pt)"]
+            u = {
+                "halaman": 2,
+                "kolom": [
+                    {"hal": 1, "kol": 0, "kurang": 0.0, "akhir_baseline": 760.2, "kosong": False},
+                    {"hal": 1, "kol": 1, "kurang": 0.0 if solved else 22.0, "akhir_baseline": 760.2 if solved else 738.2, "kosong": False},
+                    {"hal": 2, "kol": 0, "kurang": 0.0, "akhir_baseline": 760.2, "kosong": False},
+                    {"hal": 2, "kol": 1, "kurang": 0.0, "akhir_baseline": 760.2, "kosong": False},
+                ],
+                "tunggal": [], "grid": [], "masalah": masalah, "lulus": not masalah,
+            }
+            return 0, {"ketat": u, "teks": teks}, pos_mock
+
+        def fake_calon_many(body, kp, pos, u):
+            if kp[1].get("skala", 1.0) == 1.0:
+                return [{1: {"jenis": "tempat", "skala": round(1.0 - 0.01 * i, 3)}} for i in range(1, 15)]
+            return []
+
+        stat2 = {"label": ["Figure 1."], "peta_objek": [(1, 1, 2)], "bagian": []}
+        with tempfile.TemporaryDirectory(dir=BASE, prefix="test-prog-exp-") as td:
+            (Path(td) / "main.typ").write_text('#show: artikel.with(cfg, meta, header-grid: 0pt)\n', encoding="utf-8")
+            with mock.patch.object(engine, "nilai_tata_letak", side_effect=fake_nilai_prog), \
+                 mock.patch.object(engine, "pita_kecil", return_value=[]), \
+                 mock.patch.object(engine, "qa_tata_letak", side_effect=lambda *a, **k: ([], [], [])), \
+                 mock.patch.object(engine, "spesifikasi_potong_layout", return_value=[]), \
+                 mock.patch.object(engine, "cari_tarik_kata", return_value=[]), \
+                 mock.patch.object(engine, "calon_objek_ketat", side_effect=fake_calon_many), \
+                 mock.patch.object(engine, "halaman_kosong_bawah", return_value=[]), \
+                 mock.patch.object(engine, "halaman_akhir_tipis", return_value=None), \
+                 mock.patch.dict(engine.os.environ, {"ALIGN_MAX_EVAL": "30", "ALIGN_BEAM": "1", "ALIGN_PER_PARENT": "4"}):
+                kp_res = engine.pilih_kandidat(
+                    body_dasar, str(Path(td) / "body.typ"), td, {1: {"jenis": "tempat"}}, [], {}, [], stat2
+                )
+        self.assertTrue(stat2["alignment_pencarian"]["lulus"], stat2["alignment_pencarian"])
+        self.assertAlmostEqual(kp_res[1]["skala"], 0.920, places=3)
+
+    def test_spesifikasi_potong_layout_prioritizes_left_deficit_over_earlier_pita_page(self):
+        u = {
+            "halaman": 17,
+            "kolom": [
+                {"hal": 6, "kol": 0, "kurang": 0.0, "kosong": False, "baris_terlihat": 2},
+                {"hal": 10, "kol": 1, "kurang": 44.0, "kosong": False, "baris_terlihat": 56},
+                {"hal": 14, "kol": 0, "kurang": 11.0, "kosong": False, "baris_terlihat": 55},
+            ],
+            "tunggal": [],
+            "masalah": [
+                "Pita teks 2 baris hlm fisik 6",
+                "Kolom kanan hlm fisik 10: sisa 44.00 pt (maks. 11 pt)",
+                "Kolom kiri hlm fisik 14: sisa 11.00 pt (target 0 pt)",
+            ],
+        }
+        seen_calls = []
+
+        def fake_cari_potong(pdf, pos, h, kol, m, teks, teks_dasar=None):
+            seen_calls.append((h, kol, m))
+            return ("putus", h * 100 + kol * 10 + m) if m == 1 else None
+
+        orig_awal = engine.HALAMAN_AWAL_CETAK[0]
+        try:
+            engine.HALAMAN_AWAL_CETAK[0] = None
+            with mock.patch.object(engine, "cari_potong", side_effect=fake_cari_potong):
+                specs = list(engine.spesifikasi_potong_layout("teks", "fake.pdf", {}, u))
+        finally:
+            engine.HALAMAN_AWAL_CETAK[0] = orig_awal
+        self.assertTrue(specs)
+        queried_pages = {c[0] for c in seen_calls}
+        self.assertIn(13, queried_pages)
+        self.assertIn(14, queried_pages)
+        self.assertEqual(seen_calls[0][0], 13)
+
+    def test_pilih_kandidat_reserves_pita_free_beam_slot_and_strips_downstream_cuts(self):
+        body_dasar = (
+            '#import "/template_jurnal.typ": *\n'
+            "#kolom[\n#pm(1);First page paragraph.#pe(1)\n\n"
+            "#pm(2);Page five paragraph before object.#pe(2)\n]\n"
+            '#gambar("fig1.png", lebar-word: 412.0pt, penuh: true, di-tempat: true, keputusan: "@K1@", label: [Figure 1.], isi: [Cap 1])\n'
+            "#kolom[\n#pm(3);Page seven paragraph after object.#pe(3)\n]\n"
+        )
+        pos_mock = {
+            "pm-1": (1, 1, 76.535, 102.4),
+            "pm-2": (2, 5, 76.535, 102.4),
+            "pm-3": (3, 7, 76.535, 102.4),
+            "objek-info-1": ((1, 466.0), 6, 76.535, 259.9),
+        }
+
+        # Bagian 1: pita-free beam slot tetap memberi ruang untuk kandidat 0-pita walau ada 1 kiri_buruk
+        def fake_nilai_slot(teks, body_path, workdir, penuh_obj, skala):
+            Path(body_path).write_text(teks, encoding="utf-8")
+            Path(workdir, "_skala.pdf").write_bytes(b"")
+            if "skala: 0.790" in teks:
+                u = {
+                    "halaman": 8,
+                    "kolom": [{"hal": 6, "kol": 0, "kurang": 0.0, "akhir_baseline": 760.2, "kosong": False},
+                              {"hal": 6, "kol": 1, "kurang": 0.0, "akhir_baseline": 760.2, "kosong": False}],
+                    "tunggal": [], "grid": [], "masalah": [], "lulus": True,
+                }
+            elif "skala: 0.800" in teks:
+                u = {
+                    "halaman": 8,
+                    "kolom": [{"hal": 6, "kol": 0, "kurang": 11.0, "akhir_baseline": 749.2, "kosong": False},
+                              {"hal": 6, "kol": 1, "kurang": 0.0, "akhir_baseline": 760.2, "kosong": False}],
+                    "tunggal": [], "grid": [],
+                    "masalah": [
+                        "Kolom kiri hlm fisik 6: sisa 11.00 pt (target 0 pt)",
+                        "Baris tunggal ekstra A",
+                        "Baris tunggal ekstra B",
+                        "Baris tunggal ekstra C",
+                    ],
+                    "lulus": False,
+                }
+            else:
+                u = {
+                    "halaman": 8,
+                    "kolom": [{"hal": 6, "kol": 0, "kurang": 0.0, "akhir_baseline": 760.2, "kosong": False},
+                              {"hal": 6, "kol": 1, "kurang": 0.0, "akhir_baseline": 760.2, "kosong": False}],
+                    "tunggal": [], "grid": [],
+                    "masalah": [
+                        "Pita teks 2 baris hlm fisik 6",
+                        "Halaman 6 kosong 44 pt di bagian bawah",
+                        "Baris tunggal ekstra 1",
+                        "Baris tunggal ekstra 2",
+                    ],
+                    "lulus": False,
+                }
+            return 0, {"ketat": u, "teks": teks}, pos_mock
+
+        def fake_calon_slot(body, kp, pos, u):
+            if kp[1].get("skala") == 0.800:
+                return [{1: {"jenis": "tempat", "skala": 0.790}}]
+            return []
+
+        kand_slot = [
+            (0, {1: {"jenis": "bawah"}}),
+            (0, {1: {"jenis": "atas"}}),
+            (0, {1: {"jenis": "tempat", "skala": 0.800}}),
+        ]
+        stat1 = {"label": ["Figure 1."], "peta_objek": [(1, 2, 3)], "bagian": []}
+        with tempfile.TemporaryDirectory(dir=BASE, prefix="test-pita-slot-") as td:
+            (Path(td) / "main.typ").write_text('#show: artikel.with(cfg, meta, header-grid: 0pt)\n', encoding="utf-8")
+            with mock.patch.object(engine, "nilai_tata_letak", side_effect=fake_nilai_slot), \
+                 mock.patch.object(engine, "pita_kecil", return_value=[]), \
+                 mock.patch.object(engine, "qa_tata_letak", side_effect=lambda *a, **k: ([], [], [])), \
+                 mock.patch.object(engine, "spesifikasi_potong_layout", return_value=[]), \
+                 mock.patch.object(engine, "cari_tarik_kata", return_value=[]), \
+                 mock.patch.object(engine, "calon_objek_ketat", side_effect=fake_calon_slot), \
+                 mock.patch.object(engine, "halaman_kosong_bawah", return_value=[]), \
+                 mock.patch.object(engine, "halaman_akhir_tipis", return_value=None), \
+                 mock.patch.dict(engine.os.environ, {"ALIGN_MAX_EVAL": "12", "ALIGN_BEAM": "3"}):
+                kp1 = engine.pilih_kandidat(
+                    body_dasar, str(Path(td) / "body.typ"), td, {1: {"jenis": "tempat"}}, kand_slot, {}, [], stat1
+                )
+        self.assertTrue(stat1["alignment_pencarian"]["lulus"], stat1["alignment_pencarian"])
+        self.assertAlmostEqual(kp1[1]["skala"], 0.790, places=3)
+
+        # Bagian 2: pita_moves di objek hal 6 membersihkan potongan hilir hal 7 sambil menjaga potongan hulu hal 5
+        def fake_nilai_strip(teks, body_path, workdir, penuh_obj, skala):
+            Path(body_path).write_text(teks, encoding="utf-8")
+            Path(workdir, "_skala.pdf").write_bytes(b"")
+            has_upstream = "#colbreak()\n\n#pm(2)" in teks
+            has_downstream = "#colbreak()\n\n#pm(3)" in teks
+            changed_obj = ('keputusan: "apung", nomor: 1' in teks) or ("skala:" in teks)
+            solved = changed_obj and has_upstream and not has_downstream
+            masalah = [] if solved else ["Halaman fisik 6 hanya berisi 2 baris teks di sekitar objek (min. 10)"]
+            u = {
+                "halaman": 8,
+                "kolom": [{"hal": 6, "kol": 0, "kurang": 0.0, "akhir_baseline": 760.2, "kosong": False},
+                          {"hal": 6, "kol": 1, "kurang": 0.0, "akhir_baseline": 760.2, "kosong": False}],
+                "tunggal": [], "grid": [], "masalah": masalah, "lulus": not masalah,
+            }
+            return 0, {"ketat": u, "teks": teks}, pos_mock
+
+        def fake_pita_strip(pdf, pos, penuh, teks=""):
+            t_cur = teks or Path(pdf).with_name("body.typ").read_text(encoding="utf-8")
+            if 'keputusan: "tempat", nomor: 1' in t_cur and "skala:" not in t_cur:
+                return [{"hal": 6, "letak": "total", "baris": 2, "atas": None, "bawah": None, "objek": [1]}]
+            return []
+
+        stat2 = {
+            "label": ["Figure 1."],
+            "peta_objek": [(1, 2, 3)],
+            "bagian": [],
+            "resep_layout": {"keputusan": {1: {"jenis": "tempat"}}, "header": 0, "potongan": [("putus", 2), ("putus", 3)]},
+        }
+        with tempfile.TemporaryDirectory(dir=BASE, prefix="test-cut-strip-") as td:
+            (Path(td) / "main.typ").write_text('#show: artikel.with(cfg, meta, header-grid: 0pt)\n', encoding="utf-8")
+            with mock.patch.object(engine, "nilai_tata_letak", side_effect=fake_nilai_strip), \
+                 mock.patch.object(engine, "pita_kecil", side_effect=fake_pita_strip), \
+                 mock.patch.object(engine, "qa_tata_letak", side_effect=lambda *a, **k: ([], [], [])), \
+                 mock.patch.object(engine, "spesifikasi_potong_layout", return_value=[]), \
+                 mock.patch.object(engine, "cari_tarik_kata", return_value=[]), \
+                 mock.patch.object(engine, "calon_objek_ketat", return_value=[]), \
+                 mock.patch.object(engine, "halaman_kosong_bawah", return_value=[]), \
+                 mock.patch.object(engine, "halaman_akhir_tipis", return_value=None), \
+                 mock.patch.object(engine, "ukuran_gambar", return_value=(442.2, 458.9, 458.9, 1717)), \
+                 mock.patch.dict(engine.os.environ, {"ALIGN_MAX_EVAL": "12"}):
+                engine.pilih_kandidat(
+                    body_dasar, str(Path(td) / "body.typ"), td, {1: {"jenis": "tempat"}}, [], {}, [], stat2
+                )
+        self.assertTrue(stat2["alignment_pencarian"]["lulus"], stat2["alignment_pencarian"])
+        self.assertEqual(stat2["layout_terpilih"]["potongan"], [("putus", 2)])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

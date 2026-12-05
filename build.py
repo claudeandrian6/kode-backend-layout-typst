@@ -4443,6 +4443,7 @@ def catatan_kaki_semua(pdf):
 
 
 _CACHE_TEKS = {}
+_CACHE_TEKS_CLEARS = [0]
 
 
 def blok_teks(pdf, h):
@@ -4456,7 +4457,9 @@ def blok_teks(pdf, h):
     kunci = (pdf, st.st_mtime_ns, st.st_size)
     if kunci not in _CACHE_TEKS:
         _CACHE_TEKS.clear()
-        gc.collect()                     # FIX-MEMORI-GC: buang dokumen/cache PDF lama
+        _CACHE_TEKS_CLEARS[0] += 1
+        if _CACHE_TEKS_CLEARS[0] % 25 == 0:
+            gc.collect()                 # FIX-MEMORI-GC: buang dokumen/cache PDF lama secara berkala
         flags = fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES
         with fitz.open(pdf) as doc:
             _CACHE_TEKS[kunci] = [p.get_text("dict", flags=flags)["blocks"] for p in doc]
@@ -4481,32 +4484,54 @@ def baris_teks_terlihat(pdf, h):
             for page in doc:
                 rows = {}
                 crop = page.rect
+                cx0, cy0, cx1, cy1 = crop.x0, crop.y0, crop.x1, crop.y1
                 for trace in page.get_texttrace():
                     # PDF rendering mode 3 = invisible; opacity 0 juga tidak dicat.
                     if trace["type"] not in (0, 1) or trace["opacity"] <= 0:
                         continue
+                    tsize = trace["size"]
+                    tfont = trace["font"]
                     groups = {}
                     for code, _, origin, bbox in trace["chars"]:
-                        if not 0 <= code <= 0x10ffff or not all(
-                                math.isfinite(v) for v in (*origin, *bbox)):
+                        if not (0 <= code <= 0x10ffff):
                             continue
-                        if (bbox[2] <= bbox[0] or bbox[3] <= bbox[1]
-                                or bbox[2] <= crop.x0 or bbox[0] >= crop.x1
-                                or bbox[3] <= crop.y0 or bbox[1] >= crop.y1):
+                        ox, oy = origin
+                        bx0, by0, bx1, by1 = bbox
+                        if not (bx1 > bx0 and by1 > by0 and bx1 > cx0 and bx0 < cx1 and by1 > cy0 and by0 < cy1):
                             continue
-                        groups.setdefault(round(origin[1], 3), []).append(
-                            (chr(code), origin, bbox))
-                    for chars in groups.values():
-                        ink = [c for c in chars if c[0].isprintable() and not c[0].isspace()]
-                        if not ink:
+                        if not (-1e7 < ox < 1e7 and -1e7 < oy < 1e7 and -1e7 < bx0 and bx1 < 1e7 and -1e7 < by0 and by1 < 1e7):
+                            continue
+                        ch = chr(code)
+                        ry = round(oy, 3)
+                        is_ink = ch.isprintable() and not ch.isspace()
+                        g = groups.get(ry)
+                        if g is None:
+                            if is_ink:
+                                groups[ry] = [[ch], ox, oy, bx0, by0, bx1, by1, True]
+                            else:
+                                groups[ry] = [[ch], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, False]
+                        else:
+                            g[0].append(ch)
+                            if is_ink:
+                                if not g[7]:
+                                    g[1], g[2], g[3], g[4], g[5], g[6], g[7] = ox, oy, bx0, by0, bx1, by1, True
+                                else:
+                                    if bx0 < g[3]:
+                                        g[3] = bx0
+                                    if by0 < g[4]:
+                                        g[4] = by0
+                                    if bx1 > g[5]:
+                                        g[5] = bx1
+                                    if by1 > g[6]:
+                                        g[6] = by1
+                    for g in groups.values():
+                        if not g[7]:
                             continue
                         # Asal span menentukan kolom. Ujung kanan kata bisa melampaui 300 pt.
-                        x, y = ink[0][1]
+                        x, y = g[1], g[2]
                         kol = 0 if x < 300 else 1
-                        bbox = (min(c[2][0] for c in ink), min(c[2][1] for c in ink),
-                                max(c[2][2] for c in ink), max(c[2][3] for c in ink))
-                        span = dict(text="".join(c[0] for c in chars), origin=(x, y),
-                                    size=trace["size"], font=trace["font"], bbox=bbox)
+                        span = dict(text="".join(g[0]), origin=(x, y),
+                                    size=tsize, font=tfont, bbox=(g[3], g[4], g[5], g[6]))
                         rows.setdefault((kol, round(y, 3)), []).append(span)
                 lines = []
                 for (kol, _), spans in sorted(rows.items()):
@@ -5329,13 +5354,30 @@ def ukur_kolom(pdf, pos, teks, info=None):
 KOREKSI_SEIMBANG_PT = -5.5     # = KOREKSI-SEIMBANG di template_jurnal.typ (FIX-SEIMBANG-GENAP)
 
 
+_CACHE_HALAMAN = {}
+
+
 def _jumlah_halaman(pdf):
+    try:
+        st = os.stat(pdf)
+        key = (os.path.abspath(pdf), st.st_mtime_ns, st.st_size)
+        if key in _CACHE_TERLIHAT:
+            return len(_CACHE_TERLIHAT[key])
+        if key in _CACHE_HALAMAN:
+            return _CACHE_HALAMAN[key]
+    except OSError:
+        key = None
     try:
         import pymupdf as fitz
     except ImportError:
         import fitz
     with fitz.open(pdf) as doc:
-        return doc.page_count
+        n = doc.page_count
+    if key is not None:
+        if len(_CACHE_HALAMAN) > 8:
+            _CACHE_HALAMAN.clear()
+        _CACHE_HALAMAN[key] = n
+    return n
 
 
 def _belah_paragraf(t, n, teks_baris):
@@ -5667,52 +5709,89 @@ def terapkan_potong(t, spec):
     return t[:m.start()] + "#colbreak()\n\n" + t[m.start():]
 
 
+_CACHE_POTONG = {}
+
+
 def cari_potong(pdf, pos, hal, kol, m, teks, teks_dasar=None):
     """FIX-SEJAJARKAN: titik potong agar m baris terakhir kolom `kol` halaman `hal` pindah ke kolom
     berikut, tanpa menyisakan satu baris di bawah maupun memindah satu baris sendirian. None bila
     tidak mungkin (mis. baris itu bagian tautan/rumus)."""
     if m <= 0:
         return None
-    rentang_obj = []
-    for lbl, vo in pos.items():
-        mo = re.fullmatch(r"objek-info-(\d+)", lbl)
-        if not mo or not objek_penuh_teks(teks, int(mo[1])):
-            continue
-        no = int(mo[1])
-        ak = pos.get("objek-akhir-{}".format(no))
-        if ak:
-            h_start, y_start = vo[1], vo[3]
-            h_end, y_end = ak[1], ak[3]
-        else:
-            tg = float(vo[0][1]) if isinstance(vo[0], (tuple, list)) else 0.0
-            h_start, y_start = vo[1], vo[3]
-            h_end, y_end = vo[1], vo[3] + tg
-        if h_start <= hal <= h_end:
-            y_a = y_start if h_start == hal else 0.0
-            y_b = y_end if h_end == hal else 1000.0
-            rentang_obj.append((y_a, y_b))
-
-    per_y = {}                       # potongan teks pada garis dasar yang sama = satu baris
-    for l in baris_narasi_terlihat(pdf, hal):
-        if not (l["spans"] and abs(l["spans"][0]["size"] - 11) < 0.2 and l["spans"][0]["origin"][1] > 102.4
-                and l["kol"] == kol):
-            continue
-        if any(ya - 0.5 <= l["spans"][0]["origin"][1] <= yb + 0.5 for ya, yb in rentang_obj):
-            continue
-        if all("math" in sp["font"].lower() for sp in l["spans"] if sp["text"].strip()) or \
-                RE_NOMOR_RUMUS.match("".join(sp["text"] for sp in l["spans"]).strip()):
-            continue
-        y = round(l["spans"][0]["origin"][1], 1)
-        per_y.setdefault(y, []).append((l["bbox"][0], "".join(sp["text"] for sp in l["spans"])))
-    garis = sorted((y, " ".join(t for _, t in sorted(v))) for y, v in per_y.items())
+    try:
+        st_p = os.stat(pdf)
+        st_key = (st_p.st_mtime_ns, st_p.st_size)
+    except OSError:
+        st_key = None
+    ckey = (os.path.abspath(pdf) if pdf else "", st_key, id(pos), len(pos), hash(teks))
+    ctx = _CACHE_POTONG.get(ckey)
+    if ctx is None:
+        if len(_CACHE_POTONG) > 2:
+            _CACHE_POTONG.clear()
+        obj_penuh_list = []
+        for lbl, vo in pos.items():
+            mo = re.fullmatch(r"objek-info-(\d+)", lbl)
+            if not mo or not objek_penuh_teks(teks, int(mo[1])):
+                continue
+            no = int(mo[1])
+            ak = pos.get("objek-akhir-{}".format(no))
+            if ak:
+                h_start, y_start = vo[1], vo[3]
+                h_end, y_end = ak[1], ak[3]
+            else:
+                tg = float(vo[0][1]) if isinstance(vo[0], (tuple, list)) else 0.0
+                h_start, y_start = vo[1], vo[3]
+                h_end, y_end = vo[1], vo[3] + tg
+            obj_penuh_list.append((h_start, h_end, y_start, y_end))
+        ref_ids = {int(n) for n in re.findall(r"#referensi\[#pm\((\d+)\)", teks)}
+        awal_by_hk = {}
+        semua_pm = []
+        for k_pm, v_pm in pos.items():
+            if not k_pm.startswith("pm-"):
+                continue
+            n_pm = int(k_pm[3:])
+            kol_pm = 0 if v_pm[2] < 300 else 1
+            awal_by_hk.setdefault((v_pm[1], kol_pm), []).append(
+                (round(v_pm[3] if n_pm in ref_ids else v_pm[3] + 8.8, 1), n_pm)
+            )
+            semua_pm.append((v_pm[1], kol_pm, v_pm[3], n_pm))
+        for lst_hk in awal_by_hk.values():
+            lst_hk.sort()
+        semua_pm.sort()
+        ctx = {
+            "obj_penuh_list": obj_penuh_list,
+            "ref_ids": ref_ids,
+            "awal_by_hk": awal_by_hk,
+            "semua_pm": semua_pm,
+            "garis_by_hk": {},
+            "jml_hal": _jumlah_halaman(pdf),
+        }
+        _CACHE_POTONG[ckey] = ctx
+    rentang_obj = [
+        (y_start if h_start == hal else 0.0, y_end if h_end == hal else 1000.0)
+        for h_start, h_end, y_start, y_end in ctx["obj_penuh_list"]
+        if h_start <= hal <= h_end
+    ]
+    garis = ctx["garis_by_hk"].get((hal, kol))
+    if garis is None:
+        per_y = {}
+        for l in baris_narasi_terlihat(pdf, hal):
+            if not (l["spans"] and abs(l["spans"][0]["size"] - 11) < 0.2 and l["spans"][0]["origin"][1] > 102.4
+                    and l["kol"] == kol):
+                continue
+            if any(ya - 0.5 <= l["spans"][0]["origin"][1] <= yb + 0.5 for ya, yb in rentang_obj):
+                continue
+            if all("math" in sp["font"].lower() for sp in l["spans"] if sp["text"].strip()) or \
+                    RE_NOMOR_RUMUS.match("".join(sp["text"] for sp in l["spans"]).strip()):
+                continue
+            y = round(l["spans"][0]["origin"][1], 1)
+            per_y.setdefault(y, []).append((l["bbox"][0], "".join(sp["text"] for sp in l["spans"])))
+        garis = sorted((y, " ".join(t for _, t in sorted(v))) for y, v in per_y.items())
+        ctx["garis_by_hk"][(hal, kol)] = garis
     if len(garis) < m + 2:
         return None
-    ref_ids = {int(n) for n in re.findall(r"#referensi\[#pm\((\d+)\)", teks)}
-
     def awal_baris(h, c):
-        return sorted((round(v[3] if int(k[3:]) in ref_ids else v[3] + 8.8, 1), int(k[3:]))
-                      for k, v in pos.items() if k.startswith("pm-") and v[1] == h
-                      and (0 if v[2] < 300 else 1) == c)
+        return ctx["awal_by_hk"].get((h, c), [])
     mulai = awal_baris(hal, kol)
     awal_y = {round(y): n for y, n in mulai}
     y_l, teks_l = garis[-m]
@@ -5732,8 +5811,7 @@ def cari_potong(pdf, pos, hal, kol, m, teks, teks_dasar=None):
         return ("putus", awal_y[round(y_l)])
     yp, n_p = awal_paragraf_sebelum(y_l)
     if n_p is None:                                  # paragraf mulai di kolom/halaman sebelumnya
-        semua = sorted(((v[1], 0 if v[2] < 300 else 1, v[3], int(k[3:])) for k, v in pos.items()
-                        if k.startswith("pm-")))
+        semua = ctx["semua_pm"]
         sebelum = [u for u in semua if u[:2] < (hal, kol) or (u[:2] == (hal, kol) and u[2] < y_l)]
         if not sebelum:
             return None
@@ -5753,7 +5831,7 @@ def cari_potong(pdf, pos, hal, kol, m, teks, teks_dasar=None):
             return None
         h2, c2 = (hal, 1) if kol == 0 else (hal + 1, 0)
         lanjut = awal_baris(h2, c2)
-        garis2 = sorted(round(l["spans"][0]["origin"][1], 1) for l in (baris_narasi_terlihat(pdf, h2) if h2 <= _jumlah_halaman(pdf) else []) if l["spans"] and abs(l["spans"][0]["size"] - 11) < 0.2
+        garis2 = sorted(round(l["spans"][0]["origin"][1], 1) for l in (baris_narasi_terlihat(pdf, h2) if h2 <= ctx["jml_hal"] else []) if l["spans"] and abs(l["spans"][0]["size"] - 11) < 0.2
                         and l["spans"][0]["origin"][1] > 102.4 and l["kol"] == c2)
         if not garis2 or any(abs(y - garis2[0]) < 0.6 for y, _ in lanjut):
             return None                              # satu baris pindah sendirian
@@ -5942,6 +6020,7 @@ N_KANDIDAT = 4
 
 def fragmen_paragraf_ketat(pdf, pos, teks):
     """Hitung fragmen berdasarkan identitas paragraf asli, termasuk hasil colbreak manual."""
+    import bisect
     area = area_objek_ketat(pos, teks)
     lebar = {k: v for k, v in pos.items() if k.startswith("objek-info-")
              and objek_penuh_teks(teks, int(k.rsplit("-", 1)[1]))}
@@ -5977,6 +6056,12 @@ def fragmen_paragraf_ketat(pdf, pos, teks):
     headings = set(int(n) for n in re.findall(r"^=+ #pm\((\d+)\)", teks, re.M))
     pm_beku = pm_beku_teks(teks)
     masalah, tunggal = [], []
+    start_urut = {
+        k: urut(v[1], 0 if v[2] < 300 else 1, v[3] - 0.1)
+        for k, v in starts.items()
+    }
+    sorted_starts = sorted(start_urut.values())
+    sorted_baris = sorted(baris)
     for n in sorted(expected):
         if n in pm_beku:
             continue
@@ -5989,16 +6074,17 @@ def fragmen_paragraf_ketat(pdf, pos, teks):
         counts = {}
         for key in bagian:
             a, b = starts[key], ends[key]
-            lo = urut(a[1], 0 if a[2] < 300 else 1, a[3] - 0.1)
+            lo = start_urut[key]
             hi = urut(b[1], 0 if b[2] < 300 else 1, b[3] + 8.9)
-            berikut = [urut(v[1], 0 if v[2] < 300 else 1, v[3] - 0.1)
-                       for other, v in starts.items() if other != key
-                       and urut(v[1], 0 if v[2] < 300 else 1, v[3] - 0.1) > lo]
-            batas_berikut = min(berikut) if berikut else None
-            for line in baris:
-                if lo <= line <= hi and (batas_berikut is None or line < batas_berikut):
-                    lokasi = line[:3]
-                    counts.setdefault(lokasi, set()).add(line[-1])
+            idx_next = bisect.bisect_right(sorted_starts, lo)
+            batas_berikut = sorted_starts[idx_next] if idx_next < len(sorted_starts) else None
+            i_line = bisect.bisect_left(sorted_baris, lo)
+            while i_line < len(sorted_baris):
+                line = sorted_baris[i_line]
+                if line > hi or (batas_berikut is not None and line >= batas_berikut):
+                    break
+                counts.setdefault(line[:3], set()).add(line[-1])
+                i_line += 1
         if not counts:
             sumber = next((line for line in teks.splitlines()
                            if "#pm({})".format(n) in line), "")
@@ -6143,11 +6229,29 @@ def calon_objek_ketat(body, keputusan, pos, u):
     for m_str in u.get("masalah", []):
         if "Halaman terakhir" in m_str:
             buruk_keras.add(u["halaman"])
-        for h_m in re.findall(r"hlm(?: fisik)? (\d+)|Halaman (\d+)", m_str):
+        for h_m in re.findall(r"hlm(?: fisik)? (\d+)|Halaman(?: fisik)? (\d+)", m_str):
             h_val = int(h_m[0] or h_m[1])
             h_fis = h_val - awal_c + 1 if awal_c > 1 and h_val >= awal_c else h_val
             if 1 <= h_fis <= u["halaman"]:
                 buruk_keras.add(h_fis)
+    pita_hal = {}
+    for m_str in u.get("masalah", []):
+        m_pt = re.search(
+            r"Pita teks(?:\s+terjepit)?\s+(?:hanya\s+)?(\d+)\s+baris.*?(?:hlm(?:\s+fisik)?|Halaman)\s+(\d+)",
+            m_str, re.I,
+        )
+        if m_pt:
+            b_val, h_val = int(m_pt.group(1)), int(m_pt.group(2))
+            h_fis = h_val - awal_c + 1 if awal_c > 1 and h_val >= awal_c else h_val
+            if 1 <= h_fis <= u["halaman"]:
+                batas_b = PITA_TENGAH_MIN if "terjepit" in m_str.lower() else PITA_TOTAL_MIN
+                pita_hal[h_fis] = max(pita_hal.get(h_fis, 0), max(1, batas_b - b_val))
+        m_hl = re.search(r"Halaman(?:\s+fisik)?\s+(\d+)\s+hanya berisi\s+(\d+)\s+baris", m_str, re.I)
+        if m_hl:
+            h_val, b_val = int(m_hl.group(1)), int(m_hl.group(2))
+            h_fis = h_val - awal_c + 1 if awal_c > 1 and h_val >= awal_c else h_val
+            if 1 <= h_fis <= u["halaman"]:
+                pita_hal[h_fis] = max(pita_hal.get(h_fis, 0), max(1, PITA_TOTAL_MIN - b_val))
     buruk_lunak = {x["hal"] for x in u["kolom"]
                    if x["kol"] == 1 and x["hal"] != u["halaman"] and x["kurang"] > ALIGN_EPS}
     buruk = buruk_keras if buruk_keras else buruk_lunak
@@ -6257,7 +6361,21 @@ def calon_objek_ketat(body, keputusan, pos, u):
             for d_h in defisit_hal:
                 if -d_h not in urutan_delta:
                     urutan_delta.append(-d_h)
-            for d_std in (-1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6):
+            pita_need = pita_hal.get(info[1], 0)
+            if pita_need > 0:
+                for d_pt in (-pita_need, -(pita_need + 2), -(pita_need + 4), -(pita_need + 1)):
+                    if d_pt not in urutan_delta:
+                        urutan_delta.append(d_pt)
+            defisit_next = sorted({
+                int(round(abs(x["kurang"]) / 11.0))
+                for x in u.get("kolom", [])
+                if x.get("hal") == info[1] + 1 and not kolom_sah(x, u["halaman"])
+                and 11.0 - ALIGN_EPS <= abs(x.get("kurang", 0.0)) <= 77.0 + ALIGN_EPS
+            })
+            for d_n in defisit_next:
+                if -d_n not in urutan_delta:
+                    urutan_delta.append(-d_n)
+            for d_std in (-1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -8, -10, -12):
                 if d_std not in urutan_delta:
                     urutan_delta.append(d_std)
             kandidat_skala = []
@@ -6268,10 +6386,12 @@ def calon_objek_ketat(body, keputusan, pos, u):
                 (None, s_pct)
                 for s_pct in sorted(
                     (round(skala * (1 + arah * persen / 100.0), 3)
-                     for persen in (1, 2, 3, 5, 8) for arah in (-1, 1)),
+                     for persen in (1, 2, 3, 5, 8, 12, 16, 20, 25) for arah in (-1, 1)),
                     key=lambda s: abs(s - skala),
                 )
             )
+            if skala > 0.705:
+                kandidat_skala.append((None, 0.70))
             slot_terlihat = {slot_asal}
             for delta_s, s in kandidat_skala:
                 if (not 0.70 <= s <= 1.20 or abs(s - skala) < 0.001
@@ -6304,11 +6424,16 @@ def calon_objek_ketat(body, keputusan, pos, u):
                       key=lambda item: (item[1][1], item[1][3]))
                        if label.startswith("pm-") and v[1] > info[1]), None)
         if target is not None:
-            kp2 = copy.deepcopy(keputusan)
-            kp2[k] = dict(kp, jenis="tunda", target=target)
-            for mk in ("maju", "maju_hal", "lanjut", "letak"):
-                kp2[k].pop(mk, None)
-            yield kp2
+            _, q_blk = blok_objek(body, k)
+            m_next_pm = re.search(r"#pm\((\d+)\);", body[q_blk:])
+            next_pm = int(m_next_pm.group(1)) if m_next_pm else None
+            h_jdl = judul_bagian_sesudah(body, next_pm)
+            if h_jdl is None or target <= h_jdl:
+                kp2 = copy.deepcopy(keputusan)
+                kp2[k] = dict(kp, jenis="tunda", target=target)
+                for mk in ("maju", "maju_hal", "lanjut", "letak"):
+                    kp2[k].pop(mk, None)
+                yield kp2
     # Kombinasi perubahan ukuran simultan untuk pasangan 2 gambar (termasuk zero-sum (-1,+1))
     k_multi = sorted(skala_per_k)
     if len(k_multi) >= 2:
@@ -7084,19 +7209,25 @@ def spesifikasi_potong_layout(teks, pdf, pos, u, teks_dasar=None):
     for m_str in u.get("masalah", []):
         if "Halaman terakhir" in m_str:
             tidak_sah_set.add(u["halaman"])
-        for h_m in re.findall(r"hlm(?: fisik)? (\d+)|Halaman (\d+)", m_str):
+        for h_m in re.findall(r"hlm(?: fisik)? (\d+)|Halaman(?: fisik)? (\d+)", m_str):
             h_val = int(h_m[0] or h_m[1])
             awal_c = HALAMAN_AWAL_CETAK[0] or 1
             if awal_c > 1 and h_val >= awal_c:
                 h_val = h_val - awal_c + 1
             if 1 <= h_val <= u["halaman"]:
                 tidak_sah_set.add(h_val)
-    wajib = sorted(tidak_sah_set | {t["hal"] for t in u["tunggal"]})
+    kiri_set = {x["hal"] for x in u["kolom"] if x["kol"] == 0 and not kolom_sah(x, u["halaman"])}
+    kol_set = {x["hal"] for x in u["kolom"] if not kolom_sah(x, u["halaman"])} | {t["hal"] for t in u["tunggal"]}
+    wajib = (
+        sorted(kiri_set)
+        + [h for h in sorted(kol_set) if h not in kiri_set]
+        + [h for h in sorted(tidak_sah_set) if h not in kol_set]
+    )
     lunak = sorted({x["hal"] for x in u["kolom"]
                     if x["kol"] == 1 and x["hal"] != u["halaman"] and x["kurang"] > ALIGN_EPS})
     buruk = wajib if wajib else lunak
     halaman_urut = []
-    for p in buruk[:2]:
+    for p in buruk[:4]:
         for h in (p - 1, p):
             if h >= 1 and h not in halaman_urut:
                 halaman_urut.append(h)
@@ -7125,9 +7256,9 @@ def pilih_kandidat(body_dasar, body_path, workdir, keputusan, kandidat, laporan,
     import hashlib
     import time
     mulai = time.monotonic()
-    maks = max(1, int(os.environ.get("ALIGN_MAX_EVAL", "160")))
-    lebar = max(1, int(os.environ.get("ALIGN_BEAM", "3")))
-    kuota = max(4, int(os.environ.get("ALIGN_PER_PARENT", "10")))
+    maks = max(1, int(os.environ.get("ALIGN_MAX_EVAL", "220")))
+    lebar = max(1, int(os.environ.get("ALIGN_BEAM", "4")))
+    kuota = max(4, int(os.environ.get("ALIGN_PER_PARENT", "12")))
     main = os.path.join(workdir, "main.typ")
     pdf = os.path.join(workdir, "_skala.pdf")
     resep = stat.get("resep_layout")
@@ -7163,6 +7294,7 @@ def pilih_kandidat(body_dasar, body_path, workdir, keputusan, kandidat, laporan,
         )
         return len(buruk_p) + non_kol
 
+    sesudah_map = {k: n_ssd for (k, _, n_ssd) in stat.get("peta_objek", [])}
     while frontier and evaluasi < maks and time.monotonic() - mulai < BATAS_WAKTU[0]:
         generasi += 1
         for state in frontier:
@@ -7195,6 +7327,9 @@ def pilih_kandidat(body_dasar, body_path, workdir, keputusan, kandidat, laporan,
                 if p["letak"] == "tengah":
                     tambahan.append("Pita teks terjepit {} baris di antara objek hlm fisik {} (min. {})".format(
                         p["baris"], p["hal"], p.get("batas_min", PITA_TENGAH_MIN)))
+                elif p["letak"] == "total":
+                    tambahan.append("Halaman fisik {} hanya berisi {} baris teks di sekitar objek (min. {})".format(
+                        p["hal"], p["baris"], PITA_TOTAL_MIN))
                 else:
                     tambahan.append("Pita teks {} baris hlm fisik {}".format(p["baris"], p["hal"]))
             # FIX-RUANG-KOSONG-SEARCH: ruang kosong > 33 pt di bawah isi halaman juga
@@ -7239,6 +7374,10 @@ def pilih_kandidat(body_dasar, body_path, workdir, keputusan, kandidat, laporan,
                 state["tarik_next"] = []
             state["pita_moves"] = []
 
+            def _append_pita(kp_cand):
+                if kp_cand and kp_cand not in state["pita_moves"]:
+                    state["pita_moves"].append(kp_cand)
+
             def _kp_ubah_jenis(obj_id, jenis_baru):
                 kp_baru = copy.deepcopy(state["kp"])
                 kp_baru[obj_id] = dict(kp_baru[obj_id], jenis=jenis_baru)
@@ -7256,16 +7395,115 @@ def pilih_kandidat(body_dasar, body_path, workdir, keputusan, kandidat, laporan,
                 return (not body_dasar[slice(*blok_objek(body_dasar, obj_id))].startswith("#tabel(")
                         or tabel_baris_body(body_dasar, obj_id) < 15)
 
+            def _tunda_pita(obj_id, hal_min):
+                if obj_id not in state["kp"]:
+                    return None
+                I_o = pos.get("objek-info-{}".format(obj_id))
+                A_o = pos.get("objek-akhir-{}".format(obj_id))
+                if _tabel_lintas_sejati(body_dasar, obj_id, I_o, A_o):
+                    return None
+                if (body_dasar[slice(*blok_objek(body_dasar, obj_id))].startswith("#tabel(")
+                        and tabel_baris_body(body_dasar, obj_id) >= 15):
+                    return None
+                target = next(
+                    (int(lbl[3:]) for lbl, v in sorted(pos.items(), key=lambda item: (item[1][1], item[1][3]))
+                     if lbl.startswith("pm-") and v[1] > hal_min),
+                    None,
+                )
+                if target is None:
+                    return None
+                h_jdl = judul_bagian_sesudah(body_dasar, sesudah_map.get(obj_id))
+                if h_jdl is not None and target > h_jdl:
+                    return None
+                kp_now = state["kp"][obj_id]
+                if kp_now.get("jenis") == "tunda" and kp_now.get("target") == target:
+                    return None
+                kp_baru = _kp_ubah_jenis(obj_id, "tunda")
+                kp_baru[obj_id]["target"] = target
+                return kp_baru
+
+            def _shrink_pita(obj_id, butuh_baris):
+                if obj_id not in state["kp"]:
+                    return []
+                blk = body_dasar[slice(*blok_objek(body_dasar, obj_id))]
+                if not blk.startswith("#gambar(") or "chart_render_" in blk:
+                    return []
+                uk = ukuran_gambar(blk)
+                info_o = pos.get("objek-info-{}".format(obj_id))
+                if not uk or not info_o:
+                    return []
+                kp_o = state["kp"][obj_id]
+                sk_now = kp_o.get("skala", 1.0)
+                slot = 442.2 if objek_penuh(blk) else LEBAR_KOLOM_PT
+                tinggi = float(info_o[0][1])
+                extra = 8.0 if kp_o.get("jenis") in ("tunda", "atas", "bawah") else 22.0
+                tinggi_nyata = tinggi + (
+                    4.0 if (kp_o.get("jenis") == "bawah" or kp_o.get("letak") == "bawah"
+                            or (kp_o.get("jenis") == "tunda" and not objek_penuh(blk)))
+                    else 0.0
+                )
+                tetap = tinggi_nyata - uk[1] * sk_now
+                slot_asal = math.ceil((tinggi_nyata + extra) / 11.0 - 0.001)
+                slot_terlihat = {slot_asal}
+                cands = []
+                deltas = [-butuh_baris, -(butuh_baris + 1), -(butuh_baris + 2), -(butuh_baris + 4)]
+                skala_cands = [
+                    round(((slot_asal + d) * 11.0 - tetap - extra - 0.2) / uk[1], 3)
+                    for d in deltas
+                ] + [0.70]
+                for s in skala_cands:
+                    if not (0.70 <= s < sk_now - 0.001) or uk[0] * s > slot + ALIGN_EPS:
+                        continue
+                    slot_baru = math.ceil((tetap + uk[1] * s + extra) / 11.0 - 0.001)
+                    if slot_baru in slot_terlihat:
+                        continue
+                    slot_terlihat.add(slot_baru)
+                    kp_baru = copy.deepcopy(state["kp"])
+                    kp_baru[obj_id] = dict(kp_o, skala=s)
+                    cands.append(kp_baru)
+                    if len(cands) >= 4:
+                        break
+                return cands
+
+            obj_penuh_per_hal = {}
+            for k_p, is_p in penuh.items():
+                if not is_p:
+                    continue
+                I_p = pos.get("objek-info-{}".format(k_p))
+                A_p = pos.get("objek-akhir-{}".format(k_p))
+                if I_p:
+                    h_end_p = A_p[1] if A_p else I_p[1]
+                    for h_o in range(I_p[1], h_end_p + 1):
+                        obj_penuh_per_hal.setdefault(h_o, set()).add(k_p)
+
             for pt in pita_list:
                 if pt["letak"] == "bawah":
                     k1 = pt.get("atas")
                     if _bisa_apung_objek(k1, "bawah"):
-                        state["pita_moves"].append(_kp_ubah_jenis(k1, "bawah"))
+                        _append_pita(_kp_ubah_jenis(k1, "bawah"))
+                    if k1 is not None and (
+                            len(obj_penuh_per_hal.get(pt["hal"], ())) >= 2
+                            or state["kp"].get(k1, {}).get("jenis") == "bawah"):
+                        for kp_s in _shrink_pita(k1, max(PITA_TEPI_MIN - pt["baris"], PITA_TOTAL_MIN - pt["baris"])):
+                            _append_pita(kp_s)
+                        _append_pita(_tunda_pita(k1, pt["hal"]))
+                elif pt["letak"] == "total":
+                    butuh = max(1, PITA_TOTAL_MIN - pt["baris"])
+                    for obj_id in reversed(pt.get("objek") or []):
+                        for kp_s in _shrink_pita(obj_id, butuh):
+                            _append_pita(kp_s)
+                        _append_pita(_tunda_pita(obj_id, pt["hal"]))
                 elif pt["letak"] in ("atas", "tengah"):
                     k2 = pt.get("bawah")
                     target_jenis = "atas" if pt["letak"] == "atas" else "bawah"
                     if _bisa_apung_objek(k2, target_jenis):
-                        state["pita_moves"].append(_kp_ubah_jenis(k2, target_jenis))
+                        _append_pita(_kp_ubah_jenis(k2, target_jenis))
+                    if pt["letak"] == "tengah":
+                        k1 = pt.get("atas")
+                        butuh_t = max(1, pt.get("batas_min", PITA_TENGAH_MIN) - pt["baris"])
+                        for kp_s in _shrink_pita(k1, butuh_t):
+                            _append_pita(kp_s)
+                        _append_pita(_tunda_pita(k2, pt["hal"]))
                     if (k2 in state["kp"] and state["kp"][k2].get("jenis") in ("tempat", "geser")
                             and body_dasar[slice(*blok_objek(body_dasar, k2))].startswith("#tabel(")):
                         y_mulai_pt = 100.0
@@ -7283,7 +7521,7 @@ def pilih_kandidat(body_dasar, body_path, workdir, keputusan, kandidat, laporan,
                             kp_pita[k2] = dict(kp_pita[k2], jenis="pindah_pita",
                                                mode=info_pita[0], n_pm=info_pita[1],
                                                teks_baris=info_pita[2])
-                            state["pita_moves"].append(kp_pita)
+                            _append_pita(kp_pita)
             isu_now = _isu_struktural(u)
             if not u["lulus"] and (
                     (terbaik is state and len(u["masalah"]) <= 3
@@ -7297,7 +7535,7 @@ def pilih_kandidat(body_dasar, body_path, workdir, keputusan, kandidat, laporan,
                                 and x["kurang"] > ALIGN_EPS)
             if kanan_terbaik == 0 or (evaluasi - stat.get("eval_lulus_pertama", evaluasi)) >= 28:
                 break
-        unexp = sorted((p for p in population if not p["expanded"]), key=lambda p: p["score"])
+        unexp = sorted((p for p in population if not p["expanded"]), key=lambda p: (p["score"], p.get("op_offset", 0)))
         parents = unexp[:lebar]
         if lebar >= 3 and len(parents) == lebar:
             near_1 = sorted(
@@ -7330,76 +7568,144 @@ def pilih_kandidat(body_dasar, body_path, workdir, keputusan, kandidat, laporan,
                     else:
                         parents[-1] = fewest_cand[0]
                 else:
-                    hdrs = {p["header"] for p in parents}
-                    if len(hdrs) == 1:
-                        alt = next((p for p in unexp[lebar:] if p["header"] not in hdrs), None)
-                        if alt is not None:
-                            parents[-1] = alt
-        batches = []
+                    akhs = {bool(p.get("akhir_seimbang", False)) for p in parents}
+                    h_end = parents[0]["u"]["halaman"]
+                    end_bad = any(x["hal"] == h_end and not kolom_sah(x, h_end) for x in parents[0]["u"]["kolom"])
+                    alt = None
+                    if len(akhs) == 1 and end_bad:
+                        alt = next((p for p in unexp[lebar:] if bool(p.get("akhir_seimbang", False)) not in akhs), None)
+                    if alt is None:
+                        hdrs = {p["header"] for p in parents}
+                        if len(hdrs) == 1:
+                            alt = next((p for p in unexp[lebar:] if p["header"] not in hdrs), None)
+                    if alt is not None:
+                        parents[-1] = alt
+
+        def _pita_cnt(u_p):
+            return sum(1 for m in u_p.get("masalah", [])
+                       if "Pita teks" in m or "di sekitar objek" in m)
+
+        if lebar >= 3 and len(parents) == lebar and _pita_cnt(parents[0]["u"]) > 0:
+            p0_pita = _pita_cnt(parents[0]["u"])
+            if not any(_pita_cnt(p["u"]) < p0_pita for p in parents):
+                parent_ids = {id(p) for p in parents}
+                pita_clean = [
+                    p for p in unexp
+                    if id(p) not in parent_ids and _pita_cnt(p["u"]) < p0_pita
+                ]
+                if pita_clean:
+                    pita_clean.sort(key=lambda p: (_pita_cnt(p["u"]), _isu_struktural(p["u"]), p["score"]))
+                    parents[-1] = pita_clean[0]
+        parent_batches = []
         for parent in parents:
-            parent["expanded"] = True
             kp, cuts, header = parent["kp"], parent["cuts"], parent["header"]
             akhir = parent.get("akhir_seimbang", False)
-            cut_moves, tarik_moves, size_by_k, place_by_k = [], [], {}, {}
-            for spec in parent.get("cuts_next", []):
-                if not any(old[1] == spec[1] for old in cuts):
-                    cut_moves.append(node(kp, header, cuts + [spec], "potong", akhir))
-                elif spec[0] == "belah":
-                    cuts_ganti = [spec if old[1] == spec[1] else old for old in cuts]
-                    if cuts_ganti != cuts:
-                        cut_moves.append(node(kp, header, cuts_ganti, "potong", akhir))
-            tarik_used = {n_t for c in cuts if c and c[0] == "tarik" for n_t in c[1:3]}
-            for spec in parent.get("tarik_next", []):
-                if spec[1] not in tarik_used and spec[2] not in tarik_used:
-                    tarik_moves.append(node(kp, header, cuts + [spec], "tarik", akhir))
-            # Mencabut satu potongan/tarik-kata adalah operator sah; QA mengecek paragraf lagi.
-            for i in range(len(cuts)):
-                cut_moves.append(node(kp, header, cuts[:i] + cuts[i + 1:], "gabung", akhir))
-            for kp2 in calon_objek_ketat(body_dasar, kp, parent["pos"], parent["u"]):
-                k_ubah = tuple(k for k in kp if kp2[k] != kp[k])
-                ukuran = any(kp2[k].get("skala") != kp[k].get("skala") for k in kp)
-                by_k = size_by_k if ukuran else place_by_k
-                by_k.setdefault(k_ubah, []).append(
-                    node(kp2, header, cuts, "ukuran" if ukuran else "posisi", akhir))
-            size_lists = list(size_by_k.values())
-            if len(size_lists) > 1:
-                size_moves = sela_kandidat([size_lists[0], sela_kandidat(size_lists[1:], kuota)], kuota + 4)
-            else:
-                size_moves = sela_kandidat(size_lists, kuota)
-            pita_nodes = [node(kp_p, header, cuts, "posisi", akhir)
-                          for kp_p in parent.get("pita_moves", [])]
-            place_lists = list(place_by_k.values())
-            if len(place_lists) > 1:
-                place_cand = sela_kandidat([place_lists[0], sela_kandidat(place_lists[1:], kuota)], kuota + 4)
-            else:
-                place_cand = sela_kandidat(place_lists, kuota)
-            place_moves = pita_nodes + place_cand
-            header_moves = [node(kp, h, cuts, "header", akhir) for h in (11, -11, 22, -22, 0) if h != header]
-            h_akhir = parent["u"]["halaman"]
-            if (("#kolom[" in body_dasar or "#kolom-lanjut[" in body_dasar)
-                    and (any(x["hal"] == h_akhir and not kolom_sah(x, h_akhir) for x in parent["u"]["kolom"])
-                         or any(t["hal"] == h_akhir for t in parent["u"]["tunggal"]))):
-                header_moves.insert(0, node(kp, header, cuts, "akhir-seimbang", not akhir))
             p_isu = _isu_struktural(parent["u"])
             kuota_p = kuota + 6 if p_isu <= 2 else kuota
-            if p_isu == 1 and (cut_moves or tarik_moves or size_moves):
-                op_lists = [cut_moves, tarik_moves, size_moves, place_moves, header_moves]
-            elif pita_nodes:
-                op_lists = [place_moves, size_moves, cut_moves, tarik_moves, header_moves]
+            if "op_queue" not in parent:
+                def _cuts_sebelum_objek(kp_baru):
+                    if not cuts:
+                        return cuts
+                    h_ubah = [
+                        parent["pos"]["objek-info-{}".format(k)][1]
+                        for k in kp
+                        if kp_baru.get(k) != kp.get(k) and "objek-info-{}".format(k) in parent["pos"]
+                    ]
+                    if not h_ubah:
+                        return cuts
+                    h_min = min(h_ubah)
+                    return [
+                        c for c in cuts
+                        if (parent["pos"].get("pm-{}".format(c[1])) or (0, 999))[1] < h_min
+                    ]
+
+                cut_moves, tarik_moves, size_by_k, place_by_k = [], [], {}, {}
+                for spec in parent.get("cuts_next", []):
+                    if not any(old[1] == spec[1] for old in cuts):
+                        cut_moves.append(node(kp, header, cuts + [spec], "potong", akhir))
+                    elif spec[0] == "belah":
+                        cuts_ganti = [spec if old[1] == spec[1] else old for old in cuts]
+                        if cuts_ganti != cuts:
+                            cut_moves.append(node(kp, header, cuts_ganti, "potong", akhir))
+                tarik_used = {n_t for c in cuts if c and c[0] == "tarik" for n_t in c[1:3]}
+                for spec in parent.get("tarik_next", []):
+                    if spec[1] not in tarik_used and spec[2] not in tarik_used:
+                        tarik_moves.append(node(kp, header, cuts + [spec], "tarik", akhir))
+                # Mencabut satu potongan/tarik-kata adalah operator sah; QA mengecek paragraf lagi.
+                for i in range(len(cuts)):
+                    cut_moves.append(node(kp, header, cuts[:i] + cuts[i + 1:], "gabung", akhir))
+                for kp2 in calon_objek_ketat(body_dasar, kp, parent["pos"], parent["u"]):
+                    k_ubah = tuple(k for k in kp if kp2[k] != kp[k])
+                    ukuran = any(kp2[k].get("skala") != kp[k].get("skala") for k in kp)
+                    by_k = size_by_k if ukuran else place_by_k
+                    c_pre = _cuts_sebelum_objek(kp2)
+                    if c_pre != cuts:
+                        by_k.setdefault(k_ubah, []).append(
+                            node(kp2, header, c_pre, "ukuran" if ukuran else "posisi", akhir))
+                    by_k.setdefault(k_ubah, []).append(
+                        node(kp2, header, cuts, "ukuran" if ukuran else "posisi", akhir))
+                cap_list = max(kuota * 3, 24)
+                size_lists = list(size_by_k.values())
+                if len(size_lists) > 1:
+                    size_moves = sela_kandidat([size_lists[0], sela_kandidat(size_lists[1:], cap_list)], cap_list)
+                else:
+                    size_moves = sela_kandidat(size_lists, cap_list)
+                pita_nodes = []
+                for kp_p in parent.get("pita_moves", []):
+                    c_pre = _cuts_sebelum_objek(kp_p)
+                    if c_pre != cuts:
+                        pita_nodes.append(node(kp_p, header, c_pre, "posisi", akhir))
+                    pita_nodes.append(node(kp_p, header, cuts, "posisi", akhir))
+                place_lists = list(place_by_k.values())
+                if len(place_lists) > 1:
+                    place_cand = sela_kandidat([place_lists[0], sela_kandidat(place_lists[1:], cap_list)], cap_list)
+                else:
+                    place_cand = sela_kandidat(place_lists, cap_list)
+                place_moves = pita_nodes + place_cand
+                header_moves = [node(kp, h, cuts, "header", akhir) for h in (11, -11, 22, -22, 0) if h != header]
+                h_akhir = parent["u"]["halaman"]
+                if (("#kolom[" in body_dasar or "#kolom-lanjut[" in body_dasar)
+                        and (any(x["hal"] == h_akhir and not kolom_sah(x, h_akhir) for x in parent["u"]["kolom"])
+                             or any(t["hal"] == h_akhir for t in parent["u"]["tunggal"]))):
+                    header_moves.insert(0, node(kp, header, cuts, "akhir-seimbang", not akhir))
+                if p_isu == 1 and (cut_moves or tarik_moves or size_moves):
+                    op_lists = [cut_moves, tarik_moves, size_moves, place_moves, header_moves]
+                elif pita_nodes:
+                    op_lists = [place_moves, size_moves, cut_moves, tarik_moves, header_moves]
+                else:
+                    op_lists = [header_moves, size_moves, place_moves, cut_moves, tarik_moves]
+                parent["op_queue"] = sela_kandidat(op_lists, max(kuota_p * 3, 36))
+                parent["op_offset"] = 0
+                parent["exp_rounds"] = 0
+            off = parent.get("op_offset", 0)
+            batch = [(len(parent_batches), nd) for nd in parent["op_queue"][off:off + kuota_p]]
+            if batch:
+                parent_batches.append((parent, batch))
             else:
-                op_lists = [header_moves, size_moves, place_moves, cut_moves, tarik_moves]
-            batches.append(sela_kandidat(op_lists, kuota_p))
+                parent["expanded"] = True
+        batches = [b for _, b in parent_batches]
+        parents_aktif = [p for p, _ in parent_batches]
         if len(batches) > 1 and (
-                parents[0]["score"] < parents[1]["score"]
-                or len(parents[0]["u"]["masalah"]) < len(parents[1]["u"]["masalah"])
-                or (terbaik and parents[0]["u"]["masalah"] != terbaik["u"]["masalah"]
-                    and parents[1]["u"]["masalah"] == terbaik["u"]["masalah"])):
-            prio_n = len(batches[0]) if _isu_struktural(parents[0]["u"]) <= 2 else 10
+                parents_aktif[0]["score"] < parents_aktif[1]["score"]
+                or len(parents_aktif[0]["u"]["masalah"]) < len(parents_aktif[1]["u"]["masalah"])
+                or (terbaik and parents_aktif[0]["u"]["masalah"] != terbaik["u"]["masalah"]
+                    and parents_aktif[1]["u"]["masalah"] == terbaik["u"]["masalah"])):
+            prio_n = len(batches[0]) if _isu_struktural(parents_aktif[0]["u"]) <= 2 else 10
             prio = batches[0][:min(prio_n, kuota * lebar)]
             sisa = kuota * lebar - len(prio)
-            frontier = prio + (sela_kandidat([batches[0][prio_n:]] + batches[1:], sisa) if sisa > 0 else [])
+            chosen_pairs = prio + (sela_kandidat([batches[0][prio_n:]] + batches[1:], sisa) if sisa > 0 else [])
         else:
-            frontier = sela_kandidat(batches, kuota * lebar)
+            chosen_pairs = sela_kandidat(batches, kuota * lebar)
+        used_counts = [0] * len(parent_batches)
+        for p_idx, _ in chosen_pairs:
+            used_counts[p_idx] += 1
+        for p_idx, (parent, _) in enumerate(parent_batches):
+            cnt = used_counts[p_idx]
+            parent["op_offset"] = parent.get("op_offset", 0) + cnt
+            parent["exp_rounds"] = parent.get("exp_rounds", 0) + 1
+            if parent["op_offset"] >= len(parent["op_queue"]) or parent["exp_rounds"] >= 3 or cnt == 0:
+                parent["expanded"] = True
+        frontier = [nd for _, nd in chosen_pairs]
     if terbaik is None:
         raise RuntimeError("Tidak ada kandidat yang berhasil dikompilasi dan diukur")
     atur_header_grid(main, terbaik["header"])
