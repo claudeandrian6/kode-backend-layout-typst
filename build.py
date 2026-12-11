@@ -1212,6 +1212,44 @@ RE_ABSTRAK_STRUKTUR = (r"^(Purpose|Objectives?|Aims?|Background|Introduction|Con
                        r"(\s+(of\s+the\s+study|and\s+\w+))?\s*:")
 
 
+def _stringify_abstrak(x):
+    """Seperti stringify(), namun mempertahankan LineBreak (Shift+Enter) sebagai '\\n'."""
+    if isinstance(x, list):
+        return "".join(_stringify_abstrak(i) for i in x)
+    if not isinstance(x, dict):
+        return ""
+    t = x.get("t")
+    c = x.get("c")
+    if t == "Str":
+        return c
+    if t in ("Space", "SoftBreak"):
+        return " "
+    if t == "LineBreak":
+        return "\n"
+    if t == "Math":
+        return c[1]
+    if t in ("Code", "RawInline"):
+        return c[1]
+    if t in ("Image", "Link"):
+        return _stringify_abstrak(c[1])
+    if t == "Quoted":
+        return '"' + _stringify_abstrak(c[1]) + '"'
+    if t in ("Cite", "Span"):
+        return _stringify_abstrak(c[1])
+    if t in ("Note",):
+        return ""
+    if isinstance(c, list):
+        return _stringify_abstrak(c[-1] if t in ("Strong", "Emph", "Underline", "Strikeout",
+                                                 "Superscript", "Subscript", "SmallCaps") else c)
+    return ""
+
+
+def _teks_blok_abstrak(b):
+    inl = inlines_of(b) or (b["c"][2] if b.get("t") == "Header" else [])
+    teks = _stringify_abstrak(inl)
+    return re.sub(r"[ \t]*\n[ \t]*", "\n", teks).strip()
+
+
 def urai_depan(blocks):
     """Kembalikan (meta, indeks_awal_isi). Mengikuti mesin-status word_to_json.py."""
     meta = {"judul": "", "penulis": [], "afiliasi": [], "email": "", "riwayat": {},
@@ -1277,17 +1315,23 @@ def urai_depan(blocks):
         # FIX-ABSTRAK-TERSTRUKTUR: abstrak tanpa judul "Abstract" yang langsung dimulai dengan
         # sub-judul terstruktur ("Purpose:", "Background:", "Objectives:", "Tujuan:", ...)
         if mode == "afiliasi" and not m_abs and re.match(RE_ABSTRAK_STRUKTUR, t):
-            abstrak.append(t)
+            t_abs = _teks_blok_abstrak(b)
+            if t_abs:
+                abstrak.append(t_abs)
             mode = "abstrak"
             continue
         if mode == "afiliasi" and m_abs:
-            sisa = t[m_abs.end():].strip()
+            t_abs = _teks_blok_abstrak(b)
+            m_abs2 = re.search(r"(Abstract|Abstrak)\s*[:\.]", t_abs, re.I) or \
+                re.fullmatch(r"(Abstract|Abstrak)\s*[:\.]?", t_abs, re.I)
+            sisa = t_abs[m_abs2.end():].strip() if m_abs2 else t[m_abs.end():].strip()
             if sisa:
                 abstrak.append(sisa)
             mode = "abstrak"
             continue
         if mode == "abstrak":
-            abstrak.append(re.sub(r"^(Abstract|Abstrak)\s*[:\.]?\s*", "", t, flags=re.I))
+            t_abs = _teks_blok_abstrak(b)
+            abstrak.append(re.sub(r"^(Abstract|Abstrak)\s*[:\.]?\s*", "", t_abs, flags=re.I))
             continue
         # mode afiliasi: afiliasi / email / riwayat
         m_hist = re.search(r"Received\s*:", t, re.I)
@@ -3333,11 +3377,10 @@ def objek_frozen_teks(teks, k):
     return False
 
 
-def pm_beku_teks(teks):
-    """Set nomor pm (int) yang dibungkus #beku(...) dalam body.typ."""
+def _iter_blok_beku(teks):
+    """Iterasi (args_str, blok_isi) untuk setiap panggilan #beku(...)[...] dalam teks."""
     if not teks or "#beku(" not in teks:
-        return set()
-    hasil = set()
+        return
     idx = 0
     while True:
         pos_beku = teks.find("#beku(", idx)
@@ -3368,13 +3411,86 @@ def pm_beku_teks(teks):
                 kedalaman -= 1
             k += 1
         if kedalaman == 0:
-            blok_isi = teks[kb + 1:k - 1]
-            for m in re.finditer(r"#pm\((\d+)\)", blok_isi):
-                hasil.add(int(m.group(1)))
+            yield teks[kp + 1:j - 1], teks[kb + 1:k - 1]
             idx = k
         else:
             idx = kb + 1
+
+
+def pm_beku_teks(teks):
+    """Set nomor pm (int) yang dibungkus #beku(...) dalam body.typ."""
+    hasil = set()
+    for _, blok_isi in _iter_blok_beku(teks):
+        for m in re.finditer(r"#pm\((\d+)\)", blok_isi):
+            hasil.add(int(m.group(1)))
     return hasil
+
+
+def pm_beku_bergeser_teks(teks):
+    """Set nomor pm (int) dalam #beku(dx, dy, ...) yang benar-benar digeser (dx != 0 atau dy != 0)."""
+    hasil = set()
+    for args_str, blok_isi in _iter_blok_beku(teks):
+        m_xy = re.match(r"^\s*(-?[\d.]+)\s*pt\s*,\s*(-?[\d.]+)\s*pt\b", args_str)
+        if m_xy:
+            try:
+                if abs(float(m_xy.group(1))) <= 0.05 and abs(float(m_xy.group(2))) <= 0.05:
+                    continue
+            except ValueError:
+                pass
+        for m in re.finditer(r"#pm\((\d+)\)", blok_isi):
+            hasil.add(int(m.group(1)))
+    return hasil
+
+
+def pm_leading_teks(teks):
+    """Set nomor pm (int) dengan #set par(leading: Xpt) != 0pt dalam body.typ."""
+    if not teks or "leading:" not in teks:
+        return set()
+    hasil = set()
+    for line in teks.splitlines():
+        if "#set" not in line or "leading:" not in line:
+            continue
+        ml = re.search(r"#set\s+par\([^)]*\bleading\s*:\s*(-?[\d.]+)\s*pt", line)
+        if not ml:
+            continue
+        try:
+            val = float(ml.group(1))
+        except ValueError:
+            continue
+        if abs(val) <= 0.0005:
+            continue
+        for mp in re.finditer(r"#pm\((\d+)\)", line):
+            hasil.add(int(mp.group(1)))
+    return hasil
+
+
+def _rentang_pm_terkecuali(pos, pm_set):
+    """Rentang [(hal, kol, y_a, y_b), ...] bagi blok #pm(n) yang diizinkan off-grid."""
+    rentang = []
+    if not pos or not pm_set:
+        return rentang
+    for n in pm_set:
+        v = pos.get("pm-{}".format(n))
+        if not v:
+            continue
+        h_pm = v[1]
+        kol_pm = 0 if v[2] < 300 else 1
+        y_a = v[3] - 2.0
+        ve = pos.get("frag-akhir-{}-0".format(n))
+        if ve:
+            h_e = ve[1]
+            kol_e = 0 if ve[2] < 300 else 1
+            if (h_e, kol_e) == (h_pm, kol_pm):
+                # Di Typst nyata #pe() berada di baseline (ve[3] - v[3] > 4pt);
+                # jangan telan baris pertama paragraf berikutnya pada ve[3] + 11pt.
+                y_b = (ve[3] + 2.5) if (ve[3] - v[3] > 4.0) else (ve[3] + 13.0)
+                rentang.append((h_pm, kol_pm, y_a, y_b))
+            else:
+                rentang.append((h_pm, kol_pm, y_a, 770.0))
+                rentang.append((h_e, kol_e, 100.0, ve[3] + 2.5))
+        else:
+            rentang.append((h_pm, kol_pm, y_a, y_a + 50.0))
+    return rentang
 
 
 def tabel_tinggi(pos, k, batas=330.0):
@@ -4686,17 +4802,8 @@ def baris_tunggal(pdf, pos, teks=""):
     butir_pm = set(int(m.group(1)) for m in re.finditer(
         r"#butir\([^)]*\)\[#pm\((\d+)\);", teks or ""))
     pm_beku = pm_beku_teks(teks)
-    rentang_beku = []
-    for n in pm_beku:
-        v = pos.get("pm-{}".format(n))
-        if not v:
-            continue
-        h_pm = v[1]
-        kol_pm = 0 if v[2] < 300 else 1
-        y_a = v[3] - 2.0
-        ve = pos.get("frag-akhir-{}-0".format(n))
-        y_b = (ve[3] + 13.0) if ve else (y_a + 50.0)
-        rentang_beku.append((h_pm, kol_pm, y_a, y_b))
+    pm_skip = pm_beku | pm_leading_teks(teks)
+    rentang_beku = _rentang_pm_terkecuali(pos, pm_skip)
     # FIX-TUNGGAL-OBJEK: baris di dalam objek (tabel) bukan narasi
     area = area_objek_ketat(pos, teks)
     region = []
@@ -4880,17 +4987,8 @@ def baris_luar_grid(pdf, pos, teks):
     jml_hal = _jumlah_halaman(pdf)
     area = area_objek_ketat(pos, teks)
     pm_beku = pm_beku_teks(teks)
-    rentang_beku = []
-    for n in pm_beku:
-        v = pos.get("pm-{}".format(n))
-        if not v:
-            continue
-        h_pm = v[1]
-        kol_pm = 0 if v[2] < 300 else 1
-        y_a = v[3] - 2.0
-        ve = pos.get("frag-akhir-{}-0".format(n))
-        y_b = (ve[3] + 13.0) if ve else (y_a + 50.0)
-        rentang_beku.append((h_pm, kol_pm, y_a, y_b))
+    pm_skip = pm_beku | pm_leading_teks(teks)
+    rentang_beku = _rentang_pm_terkecuali(pos, pm_skip)
     for lbl, v in pos.items():
         mo = re.fullmatch(r"objek-info-(\d+)", lbl)
         if not mo or not objek_frozen_teks(teks, int(mo[1])):
@@ -5175,17 +5273,7 @@ def ukur_kolom(pdf, pos, teks, info=None):
                         prev = bawah_satu_kol.get((h, kol_o))
                         if prev is None or y0_h < prev[0]:
                             bawah_satu_kol[(h, kol_o)] = (y0_h, clr)
-    rentang_beku_semua = []
-    for n_pm in pm_beku_teks(teks):
-        v_pm = pos.get("pm-{}".format(n_pm))
-        if not v_pm:
-            continue
-        h_pm = v_pm[1]
-        kol_pm = 0 if v_pm[2] < 300 else 1
-        y_a = v_pm[3] - 2.0
-        ve_pm = pos.get("frag-akhir-{}-0".format(n_pm))
-        y_b = (ve_pm[3] + 13.0) if ve_pm else (y_a + 50.0)
-        rentang_beku_semua.append((h_pm, kol_pm, y_a, y_b))
+    rentang_beku_semua = _rentang_pm_terkecuali(pos, pm_beku_bergeser_teks(teks))
     for lbl, v in pos.items():
         mo = re.fullmatch(r"objek-info-(\d+)", lbl)
         if not mo or not objek_frozen_teks(teks, int(mo[1])):
@@ -6744,15 +6832,7 @@ def teks_tumpuk_objek(pdf, pos=None, teks=""):
     obj_beku = []
     obj_aktif = []
     if pos:
-        for n in pm_beku:
-            v = pos.get("pm-{}".format(n))
-            if not v:
-                continue
-            kol_pm = 0 if v[2] < 300 else 1
-            y_a = v[3] - 2.0
-            ve = pos.get("frag-akhir-{}-0".format(n))
-            y_b = (ve[3] + 13.0) if ve else (y_a + 50.0)
-            rentang_beku.append((v[1], kol_pm, y_a, y_b))
+        rentang_beku = _rentang_pm_terkecuali(pos, pm_beku)
         for lbl, vo in pos.items():
             mo = re.fullmatch(r"objek-info-(\d+)", lbl)
             if not mo:
@@ -6905,12 +6985,7 @@ def lubang_kolom(pdf, pos, penuh_obj, teks=""):
     akhir_ref = halaman_akhir_referensi(pos, teks)
     rentang_beku = []
     if teks:
-        for n_pm in pm_beku_teks(teks):
-            v_pm = pos.get("pm-{}".format(n_pm))
-            if v_pm:
-                ve_pm = pos.get("frag-akhir-{}-0".format(n_pm))
-                rentang_beku.append((v_pm[1], 0 if v_pm[2] < 300 else 1,
-                                     v_pm[3] - 2.0, (ve_pm[3] + 13.0) if ve_pm else v_pm[3] + 50.0))
+        rentang_beku = _rentang_pm_terkecuali(pos, pm_beku_bergeser_teks(teks))
         for lbl, v_ob in pos.items():
             mo = re.fullmatch(r"objek-info-(\d+)", lbl)
             if not mo or not objek_frozen_teks(teks, int(mo[1])) or penuh_obj.get(int(mo[1])):

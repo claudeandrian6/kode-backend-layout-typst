@@ -226,7 +226,21 @@
   show regex("(OBJECTIVES|METHODS|FINDINGS|CONCLUSION|TUJUAN|METODE|HASIL|KESIMPULAN):"): it => text(weight: "bold", fill: warna-ungu, it)
   // FIX-ABSTRAK-TERSTRUKTUR: sub-judul gaya kalimat di awal paragraf ("Purpose:", "Key Findings:")
   show regex("(?m)^(Purpose|Objectives?|Aims?|Background|Introduction|Context|Design|Methods?|Methodology|Approach|Key Findings|Findings|Results|Conclusions?|Implications|Originality|Novelty|Tujuan|Latar belakang|Metode|Hasil|Temuan|Kesimpulan|Implikasi|Kebaruan):"): it => text(weight: "bold", fill: warna-ungu, it)
-  text(10pt, meta.abstrak)
+  let raw-val = meta.at("abstrak", default: "")
+  let raw-abs = (if raw-val == none { "" } else { str(raw-val) }).replace("\r\n", "\n").replace("\r", "\n")
+  if raw-abs.contains("\n") {
+    let blok-list = raw-abs.split(regex("\n[ \t]*\n+")).map(p => p.trim()).filter(p => p != "")
+    for (bi, paragraf) in blok-list.enumerate() {
+      if bi > 0 { v(10pt, weak: false) }
+      let baris-list = paragraf.split("\n").map(l => l.trim()).filter(l => l != "")
+      for (li, baris) in baris-list.enumerate() {
+        if li > 0 { v(5pt, weak: false) }
+        block(width: 100%, above: 0pt, below: 0pt, text(10pt, baris))
+      }
+    }
+  } else {
+    text(10pt, raw-abs)
+  }
   _tanda-meta("blk-akhir-m-abstrak", nilai: "akhir")
 }
 

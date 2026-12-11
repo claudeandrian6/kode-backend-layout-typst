@@ -129,5 +129,208 @@ class MetadataQaCacheTest(unittest.TestCase):
             self.assertTrue(result["basi"])
             self.assertFalse((folder/editor.FOLDER_QA).exists())
 
+import json
+import subprocess
+import pymupdf as fitz
+
+
+class MetadataAbstractAndSyncTest(unittest.TestCase):
+    def _sample_meta(self):
+        return {
+            "judul": "Original Title for Metadata Test",
+            "judul_kalimat": "Original title for metadata test",
+            "header_ganjil": "Smith, Original Title",
+            "sitasi_penulis": "Smith, J.",
+            "penulis": [{"nama": "Jane Smith", "afiliasi": "1", "korespondensi": True}],
+            "afiliasi": ["Test University"],
+            "afiliasi_nomor": ["1"],
+            "abstrak": "Purpose: First paragraph line.\n\nMethods: Second paragraph line.\n\nOBJECTIVES: Third paragraph line.",
+            "kata_kunci": ["Alpha Key", "Beta Key", "Gamma Key"],
+            "email": "author@example.com",
+            "riwayat": {"diterima": "10 January 2026", "disetujui": "22 February 2026", "terbit": "01 March 2026"},
+            "terbitan": {"volume": 5, "nomor": 4, "tahun": 2026, "halaman_awal": 1, "edisi": "December"},
+        }
+
+    def _setup_workspace(self, folder, meta):
+        folder = Path(folder)
+        body_text = (
+            '#import "/template_jurnal.typ": *\n'
+            '= #pm(1);INTRODUCTION#pe(1)\n'
+            '#pm(2);' + ("Sample narrative text for layout test. " * 20) + '#pe(2)\n'
+        )
+        (folder / "body.typ").write_text(body_text, encoding="utf-8")
+        (folder / "meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        rel = folder.relative_to(BASE).as_posix()
+        (folder / "main.typ").write_text(
+            '#import "/template_jurnal.typ": *\n'
+            '#let cfg = json("/jurnal/bsscd/config.json")\n'
+            f'#let meta = json("/{rel}/meta.json")\n'
+            '#show: artikel.with(cfg, meta)\n'
+            '#include "body.typ"\n',
+            encoding="utf-8",
+        )
+        dok, _, _ = editor.migrasi(str(folder))
+        editor.tulis_json(str(folder / editor.NAMA_DOKUMEN), dok)
+        return folder, body_text
+
+    def test_saving_and_clearing_dates_preserves_multiline_abstract_and_keywords(self):
+        with tempfile.TemporaryDirectory(dir=BASE, prefix="test-meta-save-") as td:
+            meta = self._sample_meta()
+            folder, body_text = self._setup_workspace(td, meta)
+
+            # Even if a client sends CR/LF identical m-abstrak or "; "-joined keywords,
+            # editing/filling dates must NOT alter abstrak or kata_kunci.
+            res = editor.aksi_save(str(folder), {
+                "edits": [
+                    {"block_id": "m-riwayat-diterima", "text": "15 April 2026"},
+                    {"block_id": "m-riwayat-disetujui", "text": "20 May 2026"},
+                    {"block_id": "m-riwayat-terbit", "text": "01 June 2026"},
+                    {"block_id": "m-abstrak", "text": meta["abstrak"].replace("\n", "\r\n")},
+                    {"block_id": "m-kata-kunci", "text": "Alpha Key; Beta Key; Gamma Key"},
+                ]
+            })
+            self.assertTrue(res["ok"], res)
+            saved_meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved_meta["abstrak"], meta["abstrak"])
+            self.assertEqual(saved_meta["kata_kunci"], meta["kata_kunci"])
+            self.assertEqual(saved_meta["riwayat"], {
+                "diterima": "15 April 2026",
+                "disetujui": "20 May 2026",
+                "terbit": "01 June 2026",
+            })
+            self.assertEqual((folder / "body.typ").read_text(encoding="utf-8"), body_text)
+
+            # Clearing dates must ALSO leave abstrak and kata_kunci completely intact.
+            res2 = editor.aksi_save(str(folder), {
+                "edits": [
+                    {"block_id": "m-riwayat-diterima", "text": ""},
+                    {"block_id": "m-riwayat-disetujui", "text": ""},
+                    {"block_id": "m-riwayat-terbit", "text": ""},
+                ]
+            })
+            self.assertTrue(res2["ok"], res2)
+            cleared_meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(cleared_meta["abstrak"], meta["abstrak"])
+            self.assertEqual(cleared_meta["kata_kunci"], meta["kata_kunci"])
+            self.assertEqual(cleared_meta["riwayat"], {"diterima": "", "disetujui": "", "terbit": ""})
+
+    def test_editing_abstract_preserves_newlines_and_syncs_cached_dokumen(self):
+        with tempfile.TemporaryDirectory(dir=BASE, prefix="test-meta-sync-") as td:
+            meta = self._sample_meta()
+            folder, _ = self._setup_workspace(td, meta)
+
+            new_abs = "Para 1 via CRLF.\r\n\r\nPara 2 single below.\r\nPara 3 single line."
+            expected_abs = "Para 1 via CRLF.\n\nPara 2 single below.\nPara 3 single line."
+            res = editor.aksi_save(str(folder), {
+                "edits": [{"block_id": "m-abstrak", "text": new_abs}]
+            })
+            self.assertTrue(res["ok"], res)
+            saved_meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved_meta["abstrak"], expected_abs)
+
+            dok_reloaded = editor.muat_dokumen(str(folder))
+            blk_abs = next(b for b in dok_reloaded["blocks"] if b["id"] == "m-abstrak")
+            self.assertEqual(blk_abs["text"], expected_abs)
+
+            # Corrupt dokumen.json's cached m-abstrak with matching body_hash and ensure
+            # muat_dokumen refreshes it from meta.json instead of serving stale data.
+            dok_stale = json.loads((folder / editor.NAMA_DOKUMEN).read_text(encoding="utf-8"))
+            for b in dok_stale["blocks"]:
+                if b.get("id") == "m-abstrak":
+                    b["text"] = "STALE CORRUPTED ABSTRACT"
+                    b["content"] = "STALE CORRUPTED ABSTRACT"
+            editor.tulis_json(str(folder / editor.NAMA_DOKUMEN), dok_stale)
+
+            dok_fixed = editor.muat_dokumen(str(folder))
+            blk_fixed = next(b for b in dok_fixed["blocks"] if b["id"] == "m-abstrak")
+            self.assertEqual(blk_fixed["text"], expected_abs)
+
+    def test_typst_renders_multiline_abstract_with_paragraph_separation(self):
+        with tempfile.TemporaryDirectory(dir=BASE, prefix="test-typ-abs-") as td:
+            td_p = Path(td)
+            rel = td_p.relative_to(BASE).as_posix()
+
+            def compile_abs(abstrak_val):
+                meta = self._sample_meta()
+                meta["abstrak"] = abstrak_val
+                meta_path = td_p / "meta.json"
+                body_path = td_p / "body.typ"
+                main_path = td_p / "main.typ"
+                pdf_path = td_p / "out.pdf"
+                meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+                body_path.write_text(
+                    '#import "/template_jurnal.typ": *\n'
+                    '= #pm(1);INTRODUCTION#pe(1)\n'
+                    '#pm(2);' + ("Intro paragraph filler text. " * 25) + '#pe(2)\n',
+                    encoding="utf-8",
+                )
+                main_path.write_text(
+                    '#import "/template_jurnal.typ": *\n'
+                    '#let cfg = json("/jurnal/bsscd/config.json")\n'
+                    f'#let meta = json("/{rel}/meta.json")\n'
+                    '#show: artikel.with(cfg, meta)\n'
+                    '#include "body.typ"\n',
+                    encoding="utf-8",
+                )
+                subprocess.run(
+                    [build.TYPST, "compile", "--root", str(BASE), "--font-path", str(BASE / "fonts"),
+                     str(main_path), str(pdf_path)],
+                    check=True,
+                )
+                lines = []
+                with fitz.open(str(pdf_path)) as doc:
+                    for b in doc[0].get_text("dict")["blocks"]:
+                        if b.get("type") != 0:
+                            continue
+                        for ln in b["lines"]:
+                            if ln["bbox"][0] > 200 and 155 < ln["bbox"][1] < 450:
+                                lines.append((
+                                    float(ln["bbox"][1]),
+                                    "".join(s["text"] for s in ln["spans"]),
+                                    [s["color"] for s in ln["spans"]],
+                                ))
+                return lines
+
+            # 1) Double newline (\n\n): clear ~20pt baseline jump (~10pt blank line) + purple heading highlight
+            lines_2nl = compile_abs("First paragraph sentence.\n\nMethods: Second paragraph sentence.\n\nOBJECTIVES: Third sentence.")
+            y_first = next(y for y, t, _ in lines_2nl if "First paragraph" in t)
+            y_second, _, c_second = next((y, t, c) for y, t, c in lines_2nl if "Methods:" in t)
+            y_third, _, c_third = next((y, t, c) for y, t, c in lines_2nl if "OBJECTIVES:" in t)
+            self.assertGreaterEqual(y_second - y_first, 19.0)
+            self.assertGreaterEqual(y_third - y_second, 19.0)
+            self.assertIn(0x662785, c_second)
+            self.assertIn(0x662785, c_third)
+
+            # 2) Single newline (\n): must NOT collapse to 10pt (0pt gap); must separate cleanly (~15pt step)
+            lines_1nl = compile_abs("First single line.\nMethods: Second single line.\nFindings: Third single line.")
+            y1 = next(y for y, t, _ in lines_1nl if "First single" in t)
+            y2, _, c2 = next((y, t, c) for y, t, c in lines_1nl if "Methods:" in t)
+            y3, _, c3 = next((y, t, c) for y, t, c in lines_1nl if "Findings:" in t)
+            self.assertGreaterEqual(y2 - y1, 14.0)
+            self.assertGreaterEqual(y3 - y2, 14.0)
+            self.assertIn(0x662785, c2)
+            self.assertIn(0x662785, c3)
+
+            # 3) Edge cases: None abstract compiles without Typst crash
+            lines_none = compile_abs(None)
+            self.assertTrue(any("ABSTRACT" in t for _, t, _ in lines_none))
+
+    def test_urai_depan_preserves_linebreak_inside_abstract(self):
+        blocks = [
+            {"t": "Para", "c": [{"t": "Str", "c": "Article Title"}]},
+            {"t": "Para", "c": [{"t": "Str", "c": "Jane Smith"}, {"t": "Superscript", "c": [{"t": "Str", "c": "1"}]}]},
+            {"t": "Para", "c": [{"t": "Str", "c": "1"}, {"t": "Space"}, {"t": "Str", "c": "Test University"}]},
+            {"t": "Para", "c": [
+                {"t": "Str", "c": "Abstract:"}, {"t": "Space"},
+                {"t": "Str", "c": "First"}, {"t": "Space"}, {"t": "Str", "c": "line."},
+                {"t": "LineBreak"},
+                {"t": "Str", "c": "Second"}, {"t": "Space"}, {"t": "Str", "c": "line."},
+            ]},
+            {"t": "Para", "c": [{"t": "Str", "c": "Keywords:"}, {"t": "Space"}, {"t": "Str", "c": "A; B; C"}]},
+        ]
+        meta, _ = build.urai_depan(blocks)
+        self.assertEqual(meta["abstrak"], "First line.\nSecond line.")
+
+
 if __name__=="__main__":
     unittest.main(verbosity=2)

@@ -510,7 +510,152 @@ function findBox(h, bid) {
     assert(h.fetchCalls.some(c => c.url.includes('save_workspace')), 'Figure resize in Freeze must trigger auto-render');
   }
 
-  console.log('Freeze & Preview mode: 7 JavaScript regression scenarios passed');
+  // 8. Smart Vertical Paragraph Drag in Freeze adjusts leading (keeps freeze_y=0, freeze_slot_h=55) & reverses cleanly
+  {
+    const h = createHarness();
+    const S = loadSampleWorkspace(h);
+    h.elementsById.get('btn-freeze-layout').dispatch('click');
+
+    findBox(h, 'p-001').dispatch('pointerdown', { clientX: 100, clientY: 210 });
+    h.windowMock.dispatch('pointerup', { clientX: 100, clientY: 210 });
+    S.showGrid = true;
+
+    // Pure vertical drag down +11pt (dx=2pt < 8, dy=11pt)
+    findBox(h, 'p-001').dispatch('pointerdown', { clientX: 100, clientY: 210 });
+    h.windowMock.dispatch('pointermove', { clientX: 102, clientY: 221 });
+    h.windowMock.dispatch('pointerup', { clientX: 102, clientY: 221 });
+
+    let st1 = S.draft.edits['p-001'].style;
+    assert.strictEqual(st1.freeze_x, 0, 'Vertical paragraph stretch must keep freeze_x=0');
+    assert.strictEqual(st1.freeze_y, 0, 'Vertical paragraph stretch must NOT shift freeze_y');
+    assert.strictEqual(st1.freeze_slot_h, 55, 'Vertical paragraph stretch in Freeze must preserve freeze_slot_h=55');
+    assert.strictEqual(st1.leading, 2.75, 'Pulling 5-line (55pt) paragraph down 11pt must set leading=2.75');
+    assert.strictEqual(st1.spacing_above, undefined, 'Smart stretch must NOT set spacing_above');
+
+    // Second drag back up -11pt before auto-render fires should restore leading=0 cleanly
+    const box1After = findBox(h, 'p-001');
+    assert.strictEqual(parseFloat(box1After.style.height), 77, 'Stretched overlay height should expand by +11pt (66->77)');
+    box1After.dispatch('pointerdown', { clientX: 100, clientY: 221 });
+    h.windowMock.dispatch('pointermove', { clientX: 101, clientY: 210 });
+    h.windowMock.dispatch('pointerup', { clientX: 101, clientY: 210 });
+
+    st1 = S.draft.edits['p-001'].style;
+    assert.strictEqual(st1.leading, 0, 'Pulling stretched paragraph back up 11pt must restore leading=0');
+    assert.strictEqual(st1.freeze_y, 0, 'Pulling back up must keep freeze_y=0');
+    await h.flushAsync();
+    assert(h.fetchCalls.some(c => c.url.includes('save_workspace')), 'Smart vertical stretch in Freeze must trigger auto-render');
+  }
+
+  // 9. Smart Vertical Paragraph Drag in Flow mode adjusts leading (NOT spacing_above), while Figure drag still nudges spacing_above
+  {
+    const h = createHarness();
+    const S = loadSampleWorkspace(h);
+    S.showGrid = true;
+
+    // Paragraph vertical drag down +11pt in Flow mode
+    findBox(h, 'p-001').dispatch('pointerdown', { clientX: 100, clientY: 210 });
+    h.windowMock.dispatch('pointermove', { clientX: 100, clientY: 221 });
+    h.windowMock.dispatch('pointerup', { clientX: 100, clientY: 221 });
+
+    const stPara = S.draft.edits['p-001'].style;
+    assert.strictEqual(stPara.leading, 2.75, 'Flow mode vertical paragraph drag must adjust leading=2.75');
+    assert.strictEqual(stPara.spacing_above, undefined, 'Flow mode vertical paragraph drag must NOT set spacing_above');
+    assert.strictEqual(stPara.freeze_y, undefined, 'Flow mode drag must NOT set freeze_y');
+    await h.flushAsync();
+    assert(h.fetchCalls.some(c => c.url.includes('save_workspace')), 'Flow mode paragraph stretch must trigger auto-render');
+
+    // Non-paragraph (figure) vertical drag in Flow mode still uses spacing_above nudge
+    h.fetchCalls.length = 0;
+    findBox(h, 'fig-001').dispatch('pointerdown', { clientX: 350, clientY: 240 });
+    h.windowMock.dispatch('pointermove', { clientX: 350, clientY: 251 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 251 });
+
+    const stFigFlow = S.draft.edits['fig-001'].style;
+    assert.strictEqual(stFigFlow.spacing_above, 11, 'Figure vertical drag in Flow mode must still nudge spacing_above=11');
+  }
+
+  // 10. Smart Vertical Stretch defaults to 11pt grid-snap even when showGrid=false; Shift enables fine stretch
+  {
+    const h = createHarness();
+    const S = loadSampleWorkspace(h);
+    h.elementsById.get('btn-freeze-layout').dispatch('click');
+    S.showGrid = false;
+
+    findBox(h, 'p-001').dispatch('pointerdown', { clientX: 100, clientY: 210 });
+    h.windowMock.dispatch('pointerup', { clientX: 100, clientY: 210 });
+
+    // +14pt with showGrid=false -> snaps to +11pt (leading=2.75), NOT off-grid +14pt
+    findBox(h, 'p-001').dispatch('pointerdown', { clientX: 100, clientY: 210 });
+    h.windowMock.dispatch('pointermove', { clientX: 100, clientY: 224 });
+    h.windowMock.dispatch('pointerup', { clientX: 100, clientY: 224 });
+
+    let st1 = S.draft.edits['p-001'].style;
+    assert.strictEqual(st1.leading, 2.75, 'Default Smart Stretch must snap +14pt to +11pt even when showGrid=false');
+    assert.strictEqual(st1.freeze_slot_h, 55, 'Default Smart Stretch in Freeze must lock freeze_slot_h=55');
+
+    // Holding Shift disables 11pt snap for fine adjustment (+14pt on top of existing +11pt -> +25pt total)
+    const boxAfter = findBox(h, 'p-001');
+    boxAfter.dispatch('pointerdown', { clientX: 100, clientY: 210 });
+    h.windowMock.dispatch('pointermove', { clientX: 100, clientY: 224, shiftKey: true });
+    h.windowMock.dispatch('pointerup', { clientX: 100, clientY: 224, shiftKey: true });
+
+    st1 = S.draft.edits['p-001'].style;
+    assert.strictEqual(st1.leading, 6.25, 'Shift+drag Smart Stretch must allow fine un-snapped leading (+3.5 + 2.75)');
+  }
+
+  // 11. getFreezeSlotHeight recovers unstretched slot height when server already had leading!=0
+  {
+    const h = createHarness();
+    const S = loadSampleWorkspace(h);
+    h.ctx.applyWorkspaceState({
+      versi: 'v1',
+      halaman: 1,
+      halaman_awal: 1,
+      blocks: [
+        { id: 'p-001', jenis: 'paragraph', judul: 'Paragraf 1', text: 'First. Second. Third.', style: { leading: 2.75, freeze_slot_h: 0 } }
+      ],
+      layout_map: {
+        halaman: 1,
+        halaman_awal: 1,
+        blocks: [
+          { id: 'p-001', type: 'paragraph', label: 'Paragraf 1', page: 1, column: 1, span: 'column', x: 76.54, y: 200.0, width: 213.6, height: 66.0 }
+        ]
+      }
+    }, false);
+    assert.strictEqual(h.ctx.getFreezeSlotHeight('p-001', 66), 55, 'getFreezeSlotHeight must recover base 55pt from 66pt height with leading=2.75');
+  }
+
+  // 12. Freeze resize handles on multi-segment paragraph without slot-h are blocked safely
+  {
+    const h = createHarness();
+    const S = loadSampleWorkspace(h);
+    h.ctx.applyWorkspaceState({
+      versi: 'v1',
+      halaman: 1,
+      halaman_awal: 1,
+      blocks: [
+        { id: 'p-multi', jenis: 'paragraph', judul: 'Multi', text: 'Long multi column paragraph.', style: { freeze_x: 0, freeze_y: 0 } }
+      ],
+      layout_map: {
+        halaman: 1,
+        halaman_awal: 1,
+        blocks: [
+          { id: 'p-multi', type: 'paragraph', label: 'Multi', page: 1, column: 1, span: 'column', x: 76.54, y: 500.0, width: 213.6, height: 88.0 },
+          { id: 'p-multi', type: 'paragraph', label: 'Multi', page: 1, column: 2, span: 'column', x: 305.14, y: 102.4, width: 213.6, height: 110.0 }
+        ]
+      }
+    }, false);
+    h.elementsById.get('btn-freeze-layout').dispatch('click');
+    findBox(h, 'p-multi').dispatch('pointerdown', { clientX: 100, clientY: 520 });
+    h.windowMock.dispatch('pointerup', { clientX: 100, clientY: 520 });
+
+    const multiBox = findBox(h, 'p-multi');
+    h.ctx.onBoxHandleDown({ button: 0, clientX: 290, clientY: 550 }, multiBox, 's');
+    assert.strictEqual(S.pointer, null, 'Freeze resize handle on unsplit multi-seg paragraph must be blocked');
+    assert.strictEqual(h.ctx.draftChangeCount(), 0, 'Blocked multi-seg resize must not write draft edits');
+  }
+
+  console.log('Freeze & Preview mode: 12 JavaScript regression scenarios passed');
 })().catch(err => {
   console.error(err);
   process.exit(1);
