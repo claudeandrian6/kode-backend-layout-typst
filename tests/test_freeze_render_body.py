@@ -688,6 +688,292 @@ class FreezeRenderBodyTest(unittest.TestCase):
             self.assertAlmostEqual(s_ref[0]["y"], 707.4, delta=0.1)
             self.assertAlmostEqual(s_ref[0]["height"], 55.0, delta=0.1)
 
+    def test_batasi_stretch_batas_halaman_clamps_single_and_multi_seg_at_footer_and_object(self):
+        # 1) Single-seg near footer (11pt room above 762.4): leading=3.0 (over 24pt on 9 lines) clamps to 1.375pt
+        dok = {
+            "blocks": [
+                {
+                    "id": "p-near",
+                    "jenis": "paragraph",
+                    "tipe": "paragraph",
+                    "style": editor_blok.normal_gaya("paragraph", {
+                        "unlocked_in_freeze": True, "freeze_slot_h": 99.0, "leading": 3.0,
+                    }),
+                },
+                {
+                    "id": "p-above",
+                    "jenis": "paragraph",
+                    "tipe": "paragraph",
+                    "style": editor_blok.normal_gaya("paragraph", {
+                        "unlocked_in_freeze": True, "freeze_slot_h": 22.0, "leading": 4.0,
+                    }),
+                },
+                {
+                    "id": "p-multi",
+                    "jenis": "paragraph",
+                    "tipe": "paragraph",
+                    "style": editor_blok.normal_gaya("paragraph", {
+                        "unlocked_in_freeze": True,
+                        "seg_slot_hs": {"0": 88.0, "1": 44.0},
+                        "seg_leadings": {"0": 2.0, "1": 5.0},
+                    }),
+                },
+                {
+                    "id": "p-flow",
+                    "jenis": "paragraph",
+                    "tipe": "paragraph",
+                    "style": editor_blok.normal_gaya("paragraph", {"leading": 3.0}),
+                },
+            ]
+        }
+        peta = {
+            "blocks": [
+                {"id": "p-near", "type": "paragraph", "page": 1, "column": 2, "x": 305.14, "y": 652.4, "height": 99.0},
+                {"id": "p-above", "type": "paragraph", "page": 1, "column": 1, "x": 76.54, "y": 542.4, "height": 22.0},
+                {"id": "fig-004", "type": "figure", "page": 1, "column": 0, "span": "page", "x": 76.54, "y": 566.0, "height": 80.0},
+                {"id": "p-multi", "type": "paragraph", "page": 1, "column": 1, "x": 76.54, "y": 400.0, "height": 88.0, "segment": 0},
+                {"id": "p-multi", "type": "paragraph", "page": 2, "column": 2, "x": 305.14, "y": 718.4, "height": 44.0, "segment": 1},
+                {"id": "p-flow", "type": "paragraph", "page": 2, "column": 2, "x": 305.14, "y": 700.0, "height": 62.4},
+            ]
+        }
+        editor_blok._batasi_stretch_batas_halaman(dok, peta, "", {"p-near", "p-above", "p-multi", "p-flow"})
+        by_id = {b["id"]: b for b in dok["blocks"]}
+        self.assertGreaterEqual(by_id["p-near"]["style"]["leading"], 1.375)
+        self.assertLessEqual(by_id["p-near"]["style"]["leading"], 1.5)
+        self.assertEqual(by_id["p-above"]["style"]["leading"], 0.0)
+        self.assertAlmostEqual(by_id["p-multi"]["style"]["seg_leadings"]["0"], 2.0, places=3)
+        self.assertEqual(by_id["p-multi"]["style"]["seg_leadings"]["1"], 0.0)
+        # Flow mode block (not frozen / no freeze_slot_h) stays untouched so Typst reflows normally
+        self.assertEqual(by_id["p-flow"]["style"]["leading"], 3.0)
+
+        # Positive #kaki-naik(1, 22.0pt) restricts p-near further so leading clamps to 0.0
+        dok["blocks"][0]["style"]["leading"] = 2.0
+        editor_blok._batasi_stretch_batas_halaman(dok, peta, "#kaki-naik(1, 22.0pt)\n", {"p-near"})
+        self.assertEqual(dok["blocks"][0]["style"]["leading"], 0.0)
+
+        # Negative #kaki-naik(1, -11.0pt) expands limit by +11pt so p-near allows larger stretch (~2.875)
+        dok["blocks"][0]["style"]["leading"] = 2.5
+        editor_blok._batasi_stretch_batas_halaman(dok, peta, "#kaki-naik(1, -11.0pt)\n", {"p-near"})
+        self.assertAlmostEqual(dok["blocks"][0]["style"]["leading"], 2.5, places=3)
+
+        # An 11pt gap above a below-object (fig-004 at y=577.4 for p-above ending at 564.4 -> avail 11pt) permits leading > 0
+        peta_gap = json.loads(json.dumps(peta))
+        peta_gap["blocks"][2]["y"] = 577.4
+        dok["blocks"][1]["style"]["leading"] = 11.0
+        editor_blok._batasi_stretch_batas_halaman(dok, peta_gap, "", {"p-above"})
+        self.assertGreater(dok["blocks"][1]["style"]["leading"], 9.0)
+
+    def test_typst_cut_and_stretch_near_footer_never_overflows_baris_luber(self):
+        kerja_dir = BASE / "kerja"
+        kerja_dir.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=kerja_dir) as td:
+            td_p = Path(td)
+            rel_td = os.path.relpath(td_p, BASE).replace("\\", "/")
+            (td_p / "meta.json").write_text(json.dumps({
+                "judul": "Cut Stretch Footer Guard",
+                "judul_kalimat": "Cut stretch footer guard",
+                "penulis": [{"nama": "Author One", "afiliasi": "1", "korespondensi": True}],
+                "afiliasi": ["Inst"],
+                "afiliasi_nomor": ["1"],
+                "email": "a@example.com",
+                "riwayat": {"diterima": "1", "disetujui": "2", "terbit": "3"},
+                "abstrak": " ".join(["Abstract"] * 25),
+                "kata_kunci": ["a", "b"],
+                "sitasi_penulis": "Author, A.",
+                "header_ganjil": "Author",
+                "terbitan": {"volume": 6, "nomor": 2, "edisi": "December", "tahun": 2026, "halaman_awal": 880},
+                "_halaman_akhir": 882,
+            }), encoding="utf-8")
+
+            p1 = " ".join(["Intro" + str(i) for i in range(420)]) + "."
+            p2 = " ".join(["Target" + str(i) for i in range(120)]) + "."
+            p3 = " ".join(["After" + str(i) for i in range(180)]) + "."
+            body_src = (
+                '#import "/template_jurnal.typ": *\n\n'
+                '#kolom[\n'
+                f'#pm(1);{p1} #pe(1)\n\n'
+                f'#pm(2);{p2} #pe(2)\n\n'
+                f'#pm(3);{p3} #pe(3)\n'
+                ']\n'
+            )
+            (td_p / "body.typ").write_text(body_src, encoding="utf-8")
+            (td_p / "main.typ").write_text(
+                '#import "/template_jurnal.typ": *\n'
+                '#let cfg = json("/jurnal/bsscd/config.json")\n'
+                f'#let meta = json("/{rel_td}/meta.json")\n'
+                '#show: artikel.with(cfg, meta)\n'
+                '#include "body.typ"\n',
+                encoding="utf-8",
+            )
+            pdf_out = td_p / "hasil.pdf"
+            subprocess.run(
+                [build.TYPST, "compile", "--root", str(BASE),
+                 "--font-path", str(BASE / "fonts"), str(td_p / "main.typ"), str(pdf_out)],
+                check=True, capture_output=True,
+            )
+            pos0, err0 = build.kueri_posisi(str(td_p / "main.typ"))
+            self.assertIsNotNone(pos0, err0)
+            editor_blok._simpan_peta_tata_letak(str(td_p), pos0, halaman=build._jumlah_halaman(str(pdf_out)))
+            lmap0 = json.loads((td_p / "layout_map.json").read_text(encoding="utf-8"))
+
+            # Pick block residing at the bottom of column 1 page 1 (or page 2 col 1)
+            cands = sorted(
+                [s for s in lmap0["blocks"] if s["type"] == "paragraph" and s["height"] >= 33.0],
+                key=lambda s: (s["y"] + s["height"]),
+                reverse=True,
+            )
+            tgt = cands[0]
+            res = editor_blok.aksi_save(str(td_p), {
+                "splits": [{
+                    "block_id": tgt["id"],
+                    "split_ratio": 0.5,
+                    "colbreak": False,
+                    "frozen": True,
+                    "freeze_x": 0,
+                    "freeze_y": 0,
+                    "cut_page": tgt["page"],
+                    "cut_column": tgt["column"],
+                    "cut_y": tgt["y"] + min(22.0, tgt["height"] * 0.5),
+                }],
+                "edits": [{
+                    "block_id": tgt["id"] + "a",
+                    "style": {
+                        "frozen": False,
+                        "unlocked_in_freeze": True,
+                        "freeze_x": 0,
+                        "freeze_y": 0,
+                        "leading": 3.0,
+                        "freeze_slot_h": max(11.0, tgt["height"] - 22.0),
+                    },
+                }],
+            })
+            self.assertTrue(res.get("ok"), res)
+            self.assertEqual(build.baris_luber(str(pdf_out)), [])
+            pos1, _ = build.kueri_posisi(str(td_p / "main.typ"))
+            body1 = (td_p / "body.typ").read_text(encoding="utf-8")
+            kol1 = build.ukur_kolom(str(pdf_out), pos1, body1)
+            self.assertTrue(all((k.get("kurang") or 0.0) >= -1.0 for k in kol1), kol1)
+
+    def test_simpan_peta_trims_short_multi_seg_and_aksi_save_kaki_naik_with_stretch(self):
+        kerja_dir = BASE / "kerja"
+        kerja_dir.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=kerja_dir) as td:
+            td_p = Path(td)
+            rel_td = os.path.relpath(td_p, BASE).replace("\\", "/")
+            (td_p / "meta.json").write_text(json.dumps({
+                "judul": "Trim MultiSeg & Kaki Naik Stretch",
+                "judul_kalimat": "Trim multiseg & kaki naik stretch",
+                "penulis": [{"nama": "Author One", "afiliasi": "1", "korespondensi": True}],
+                "afiliasi": ["Inst"],
+                "afiliasi_nomor": ["1"],
+                "email": "a@example.com",
+                "riwayat": {"diterima": "1", "disetujui": "2", "terbit": "3"},
+                "abstrak": " ".join(["Abstract"] * 25),
+                "kata_kunci": ["a", "b"],
+                "sitasi_penulis": "Author, A.",
+                "header_ganjil": "Author",
+                "terbitan": {"volume": 6, "nomor": 2, "edisi": "December", "tahun": 2026, "halaman_awal": 828},
+                "_halaman_akhir": 830,
+            }), encoding="utf-8")
+
+            # Use a tall paragraph + heading so column 2 page 1 ends short by >= 11pt above 762.4
+            p1 = " ".join(["Alpha" + str(i) for i in range(420)]) + "."
+            p2 = " ".join(["Beta" + str(i) for i in range(210)]) + "."
+            p3 = " ".join(["Gamma" + str(i) for i in range(160)]) + "."
+            body_src = (
+                '#import "/template_jurnal.typ": *\n\n'
+                '#kolom[\n'
+                f'#pm(1);{p1} #pe(1)\n\n'
+                '#celah()\n'
+                '== #pm(2);Section Heading #pe(2)\n\n'
+                f'#pm(3);{p2} #pe(3)\n\n'
+                f'#pm(4);{p3} #pe(4)\n'
+                ']\n'
+            )
+            (td_p / "body.typ").write_text(body_src, encoding="utf-8")
+            (td_p / "main.typ").write_text(
+                '#import "/template_jurnal.typ": *\n'
+                '#let cfg = json("/jurnal/bsscd/config.json")\n'
+                f'#let meta = json("/{rel_td}/meta.json")\n'
+                '#show: artikel.with(cfg, meta)\n'
+                '#include "body.typ"\n',
+                encoding="utf-8",
+            )
+            pdf_out = td_p / "hasil.pdf"
+            subprocess.run(
+                [build.TYPST, "compile", "--root", str(BASE),
+                 "--font-path", str(BASE / "fonts"), str(td_p / "main.typ"), str(pdf_out)],
+                check=True, capture_output=True,
+            )
+            pos0, err0 = build.kueri_posisi(str(td_p / "main.typ"))
+            self.assertIsNotNone(pos0, err0)
+            editor_blok._simpan_peta_tata_letak(str(td_p), pos0, halaman=build._jumlah_halaman(str(pdf_out)))
+            lmap0 = json.loads((td_p / "layout_map.json").read_text(encoding="utf-8"))
+
+            # Verify _batasi_stretch_batas_halaman trusts PDF word bottoms even if given an untrimmed peta_ref
+            multi_ids = {s["id"] for s in lmap0["blocks"] if sum(1 for x in lmap0["blocks"] if x["id"] == s["id"]) >= 2}
+            self.assertTrue(multi_ids, "Expected at least one multi-segment paragraph")
+            by_id = {}
+            for s in lmap0["blocks"]:
+                by_id.setdefault(s["id"], []).append(s)
+            mid_id = next(iter(multi_ids))
+            first_seg = sorted(by_id[mid_id], key=lambda s: (s["page"], s["column"], s["y"]))[0]
+            # Verify PDF-trimmed layout_map never inflates an intermediate segment past its actual lines when short
+            pos_kol = build.ukur_kolom(str(pdf_out), pos0, body_src)
+            match_kol = next(
+                (k for k in pos_kol if k["hal"] == first_seg["page"] and k["kol"] == (first_seg["column"] - 1)),
+                None,
+            )
+            if match_kol and (match_kol.get("kurang") or 0.0) >= 10.0:
+                self.assertLessEqual(first_seg["y"] + first_seg["height"], 755.0)
+
+            # Simulate stale untrimmed peta height=762.4 - y on first_seg + check _batasi_stretch_batas_halaman with pdf_path
+            dok_tmp = editor_blok.muat_dokumen(str(td_p), tulis=False)
+            blk_tmp = next(b for b in dok_tmp["blocks"] if b["id"] == mid_id)
+            blk_tmp["style"]["seg_leadings"] = {"0": 0.45}
+            stale_peta = json.loads(json.dumps(lmap0))
+            stale_seg = next(s for s in stale_peta["blocks"] if s["id"] == mid_id and s["segment"] == first_seg["segment"])
+            stale_seg["height"] = round(762.4 - stale_seg["y"], 3)
+            if match_kol and (match_kol.get("kurang") or 0.0) >= 10.0:
+                editor_blok._batasi_stretch_batas_halaman(
+                    dok_tmp, stale_peta, body_src, {mid_id}, pdf_path=str(pdf_out),
+                )
+                self.assertGreater(blk_tmp["style"]["seg_leadings"]["0"], 0.3)
+
+            # Combined kaki_naik[2] = -1 + positive leading stretch on 1-seg bottom-flush p-003 on page 2
+            p2_cands = sorted(
+                [s for s in lmap0["blocks"] if s["type"] == "paragraph" and s["page"] == 2 and s["id"] not in multi_ids and s["height"] >= 33.0],
+                key=lambda s: (s["y"] + s["height"]),
+                reverse=True,
+            )
+            self.assertTrue(p2_cands, lmap0["blocks"])
+            tgt = p2_cands[0]
+            res = editor_blok.aksi_save(str(td_p), {
+                "kaki_naik": {"2": -1},
+                "edits": [{
+                    "block_id": tgt["id"],
+                    "style": {
+                        "frozen": False,
+                        "unlocked_in_freeze": True,
+                        "freeze_x": 0,
+                        "freeze_y": 0,
+                        "leading": 0.25,
+                        "freeze_slot_h": tgt["height"],
+                    },
+                }],
+            })
+            self.assertTrue(res.get("ok"), res)
+            dok_after = editor_blok.muat_dokumen(str(td_p), tulis=False)
+            blk_after = next(b for b in dok_after["blocks"] if b["id"] == tgt["id"])
+            self.assertAlmostEqual(blk_after["style"]["leading"], 0.25, places=3)
+            # Confirm page 2 narrative lines stay within lowered footer (-11pt -> 771.2pt + ALIGN_EPS)
+            max_y2 = max(
+                s["origin"][1]
+                for ln in build.baris_narasi_terlihat(str(pdf_out), 2)
+                for s in ln.get("spans", [])
+            )
+            self.assertLessEqual(max_y2, 771.8)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

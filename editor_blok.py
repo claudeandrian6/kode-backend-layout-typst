@@ -2512,6 +2512,303 @@ def _auto_slot_h_beku(blok, st_lama, peta_lama, hitung_seg):
     blok["style"] = normal_gaya(blok.get("jenis", "paragraph"), st_baru)
 
 
+def _batas_bawah_kolom_seg(hal, kol, y_bawah_cur, ob_segs_hal, kaki_map):
+    """Hitung batas Y terbawah yang aman (footer & objek di bawahnya) untuk segmen pada (hal, kol)."""
+    raw_kaki = angka((kaki_map or {}).get(str(int(hal)), (kaki_map or {}).get(int(hal))), 0.0)
+    baris_kaki = clamp(raw_kaki, -2.0, 2.0)
+    batas = BAWAH_KOLOM - (baris_kaki * 11.0)
+    for ob in ob_segs_hal or ():
+        ob_span = ob.get("span")
+        ob_col = int(ob.get("column") or 0)
+        if not (ob_span == "page" or ob_col == 0 or ob_col == int(kol)):
+            continue
+        ob_y = angka(ob.get("y"), 0.0)
+        if ob_y >= y_bawah_cur - 2.0:
+            batas = min(batas, ob_y - 2.0)
+    return round(batas, 3)
+
+
+def _batasi_stretch_batas_halaman(dok, peta_ref, body_txt, edited_ids, pdf_path=None):
+    """Batasi leading positif di Mode Freeze agar tidak menembus footer/objek di bawah paragraf."""
+    if not dok or not isinstance(peta_ref, dict) or not edited_ids:
+        return
+    segs_semua = peta_ref.get("blocks") or []
+    if not segs_semua:
+        return
+    kaki_map = _baca_kaki_body(body_txt or "")
+    segs_teks_by_id = {}
+    ob_by_hal = {}
+    for s in segs_semua:
+        if not isinstance(s, dict):
+            continue
+        sid = s.get("id")
+        tp = s.get("type")
+        if tp in ("figure", "table"):
+            ob_by_hal.setdefault(int(s.get("page") or 0), []).append(s)
+        elif sid:
+            segs_teks_by_id.setdefault(sid, []).append(s)
+
+    pdf_doc_ref = [None]
+    pdf_words_ref = {}
+
+    def _tinggi_pdf_efektif(hal, kol, y_eff, h_base, batas):
+        if not pdf_path or not os.path.isfile(pdf_path):
+            return h_base
+        if (y_eff + h_base) < (batas - 3.5):
+            return h_base
+        if hal not in pdf_words_ref:
+            try:
+                if pdf_doc_ref[0] is None:
+                    try:
+                        import pymupdf as fitz  # noqa: E402
+                    except Exception:  # noqa: BLE001
+                        import fitz  # noqa: E402
+                    pdf_doc_ref[0] = fitz.open(pdf_path)
+                doc_r = pdf_doc_ref[0]
+                if 1 <= hal <= len(doc_r):
+                    pdf_words_ref[hal] = [(w[0], w[1], w[3]) for w in doc_r[hal - 1].get_text("words")]
+                else:
+                    pdf_words_ref[hal] = []
+            except Exception:  # noqa: BLE001
+                pdf_words_ref[hal] = []
+        words_h = pdf_words_ref.get(hal) or []
+        x0_m, x0_x = (70.0, 295.0) if int(kol) == 1 else (298.0, 525.0)
+        y_lo = float(y_eff) - 2.0
+        y_hi = min(float(y_eff) + float(h_base) + 2.5, float(batas) + 2.5)
+        w3s = [w3 for w0, w1, w3 in words_h if x0_m <= w0 <= x0_x and y_lo <= w3 <= y_hi and w1 >= y_eff - 2.5]
+        if w3s and max(w3s) < (float(y_eff) + float(h_base) - 3.5):
+            return max(11.0, round(max(w3s) - float(y_eff), 3))
+        return h_base
+
+    try:
+        for b in dok.get("blocks", []):
+            bid = b.get("id")
+            if not bid or bid not in edited_ids or b.get("jenis") in ("meta", "figure", "table"):
+                continue
+            st = b.get("style") or {}
+            seg_leads = st.get("seg_leadings") or {}
+            has_seg_stretch = any(angka(v) > 0.0005 for v in seg_leads.values())
+            lead = angka(st.get("leading"), 0.0)
+            if lead <= 0.0005 and not has_seg_stretch:
+                continue
+            fx = angka(st.get("freeze_x"), 0.0)
+            fy = angka(st.get("freeze_y"), 0.0)
+            fw = angka(st.get("freeze_w"), 0.0)
+            slot_h = angka(st.get("freeze_slot_h"), 0.0)
+            is_freeze = (
+                bool(st.get("frozen"))
+                or bool(st.get("unlocked_in_freeze"))
+                or abs(fx) > 0.05
+                or abs(fy) > 0.05
+                or fw > 1.0
+                or slot_h > 1.0
+                or has_seg_stretch
+            )
+            if not is_freeze:
+                continue
+
+            segs_b = sorted(
+                segs_teks_by_id.get(bid, []),
+                key=lambda s: (int(s.get("page") or 0), int(s.get("column") or 1), angka(s.get("y"), 0.0), int(s.get("segment") or 0)),
+            )
+            if not segs_b:
+                continue
+
+            st_baru = dict(st)
+            berubah = False
+            if has_seg_stretch:
+                seg_shs = st.get("seg_slot_hs") or {}
+                leads_baru = dict(seg_leads)
+                for idx_s, sg in enumerate(segs_b):
+                    ks = str(idx_s)
+                    if ks not in leads_baru and idx_s not in leads_baru:
+                        continue
+                    cur_l = angka(leads_baru.get(ks, leads_baru.get(idx_s)), 0.0)
+                    if cur_l <= 0.0005:
+                        continue
+                    hal = int(sg.get("page") or 1)
+                    kol = int(sg.get("column") or (1 if angka(sg.get("x"), 0.0) < 296 else 2))
+                    y_eff = angka(sg.get("y"), 0.0)
+                    h_base = angka(seg_shs.get(ks, seg_shs.get(idx_s)), 0.0)
+                    if h_base <= 1.0:
+                        h_base = max(11.0, angka(sg.get("height"), 11.0))
+                    batas = _batas_bawah_kolom_seg(hal, kol, y_eff + h_base, ob_by_hal.get(hal), kaki_map)
+                    if abs(fx) <= 0.05 and abs(fy) <= 0.05:
+                        h_trim = _tinggi_pdf_efektif(hal, kol, y_eff, h_base, batas)
+                        if h_trim < h_base - 3.5:
+                            h_base = h_trim
+                            batas = _batas_bawah_kolom_seg(hal, kol, y_eff + h_base, ob_by_hal.get(hal), kaki_map)
+                    n_lines = max(1, int(round(h_base / 11.0)))
+                    raw_ruang = batas - (y_eff + h_base)
+                    ruang = (raw_ruang + 1.0) if raw_ruang >= 3.0 else max(0.0, raw_ruang)
+                    max_lead = round(ruang / (n_lines - 1), 3) if n_lines >= 2 else 0.0
+                    if cur_l > max_lead + 0.001:
+                        leads_baru[ks if ks in leads_baru else idx_s] = 0.0 if max_lead <= 0.005 else max_lead
+                        berubah = True
+                if berubah:
+                    st_baru["seg_leadings"] = leads_baru
+            elif lead > 0.0005:
+                sg = segs_b[-1]
+                hal = int(sg.get("page") or 1)
+                kol = int(sg.get("column") or (1 if angka(sg.get("x"), 0.0) < 296 else 2))
+                y_eff = angka(sg.get("y"), 0.0) + (fy - angka(sg.get("freeze_y"), 0.0))
+                h_base = slot_h if slot_h > 1.0 else max(11.0, angka(sg.get("height"), 11.0))
+                batas = _batas_bawah_kolom_seg(hal, kol, y_eff + h_base, ob_by_hal.get(hal), kaki_map)
+                if abs(fx) <= 0.05 and abs(fy) <= 0.05:
+                    h_trim = _tinggi_pdf_efektif(hal, kol, y_eff, h_base, batas)
+                    if h_trim < h_base - 3.5:
+                        h_base = h_trim
+                        batas = _batas_bawah_kolom_seg(hal, kol, y_eff + h_base, ob_by_hal.get(hal), kaki_map)
+                n_lines = max(1, int(round(h_base / 11.0)))
+                raw_ruang = batas - (y_eff + h_base)
+                ruang = (raw_ruang + 1.0) if raw_ruang >= 3.0 else max(0.0, raw_ruang)
+                max_lead = round(ruang / (n_lines - 1), 3) if n_lines >= 2 else 0.0
+                if lead > max_lead + 0.001:
+                    st_baru["leading"] = 0.0 if max_lead <= 0.005 else max_lead
+                    berubah = True
+
+            if berubah:
+                b["style"] = normal_gaya(b.get("tipe") or b.get("jenis", "paragraph"), st_baru)
+    finally:
+        if pdf_doc_ref[0] is not None:
+            try:
+                pdf_doc_ref[0].close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _kalibrasi_luber_beku(folder, dok, body_template, meta, multi_seg_ids, edited_ids, main_text=None):
+    """Jaring pengaman pasca-kompilasi: bila blok beku yang diedit masih luber footer, kurangi peregangan."""
+    if not dok or not edited_ids:
+        return None
+    pdf_out = os.path.join(folder, "hasil.pdf")
+    if not os.path.isfile(pdf_out):
+        return None
+    has_freeze_edit = False
+    blok_by_id = {}
+    for b in dok.get("blocks", []):
+        bid = b.get("id")
+        if not bid or bid not in edited_ids or b.get("jenis") in ("meta", "figure", "table"):
+            continue
+        blok_by_id[bid] = b
+        st = b.get("style") or {}
+        seg_leads = st.get("seg_leadings") or {}
+        if (
+            bool(st.get("frozen"))
+            or bool(st.get("unlocked_in_freeze"))
+            or angka(st.get("freeze_slot_h"), 0.0) > 1.0
+            or any(abs(angka(v)) > 0.0005 for v in seg_leads.values())
+            or abs(angka(st.get("freeze_y"))) > 0.05
+        ):
+            has_freeze_edit = True
+    if not has_freeze_edit:
+        return None
+
+    try:
+        from build import ALIGN_EPS, baris_luber, baris_narasi_terlihat
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        import pymupdf as fitz  # noqa: E402
+    except Exception:  # noqa: BLE001
+        import fitz  # noqa: E402
+
+    kaki_map = _baca_kaki_body(body_template or "")
+    k_akhir = None
+    for _ in range(2):
+        luber = baris_luber(pdf_out)
+        if not luber:
+            break
+        over_by_col = {}
+        try:
+            with fitz.open(pdf_out) as doc:
+                for h_ov, _ in luber:
+                    if h_ov < 1 or h_ov > len(doc):
+                        continue
+                    page = doc[h_ov - 1]
+                    garis = [
+                        d["rect"].y0 for d in page.get_drawings()
+                        if d["rect"].width > 400 and d["rect"].height < 2 and 700 < d["rect"].y0 < 780
+                    ]
+                    y_footer = max(garis) if garis else None
+                    raw_kaki = angka(kaki_map.get(str(h_ov), kaki_map.get(h_ov)), 0.0)
+                    baris_kaki = clamp(raw_kaki, -2.0, 2.0)
+                    base_limit = 760.2 - min(0.0, baris_kaki * 11.0)
+                    for line in baris_narasi_terlihat(pdf_out, h_ov):
+                        kol_ln = 1 if line.get("kol", 0) == 0 else 2
+                        for s in line.get("spans", []):
+                            ov1 = float(s["origin"][1]) - base_limit
+                            ov2 = (float(s["bbox"][3]) - (y_footer - 1.2)) if y_footer is not None else 0.0
+                            ex = max(ov1, ov2)
+                            if ex > ALIGN_EPS:
+                                key_hk = (h_ov, kol_ln)
+                                if ex > over_by_col.get(key_hk, 0.0):
+                                    over_by_col[key_hk] = ex
+        except Exception:  # noqa: BLE001
+            break
+        if not over_by_col:
+            break
+
+        peta_now = baca_json(os.path.join(folder, "layout_map.json"), {}) or {}
+        segs_by_bid = {}
+        for s in (peta_now.get("blocks") or []):
+            if s.get("id") in blok_by_id:
+                segs_by_bid.setdefault(s["id"], []).append(s)
+
+        changed = False
+        for (h_ov, kol_ln), excess in over_by_col.items():
+            kandidat = []
+            for bid, s_list in segs_by_bid.items():
+                s_sorted = sorted(
+                    s_list,
+                    key=lambda s: (int(s.get("page") or 0), int(s.get("column") or 1), angka(s.get("y"), 0.0), int(s.get("segment") or 0)),
+                )
+                for idx_s, s in enumerate(s_sorted):
+                    if int(s.get("page") or 0) == h_ov and int(s.get("column") or 1) == kol_ln:
+                        kandidat.append((angka(s.get("y"), 0.0) + angka(s.get("height"), 0.0), bid, idx_s, s))
+            if not kandidat:
+                continue
+            kandidat.sort(reverse=True)
+            _, bid_hit, idx_hit, sg_hit = kandidat[0]
+            b_hit = blok_by_id[bid_hit]
+            st_hit = dict(b_hit.get("style") or {})
+            seg_leads = dict(st_hit.get("seg_leadings") or {})
+            seg_shs = st_hit.get("seg_slot_hs") or {}
+            need_reduce = excess + 0.6
+            k_str = str(idx_hit)
+            if seg_leads and angka(seg_leads.get(k_str, seg_leads.get(idx_hit)), 0.0) > 0.0005:
+                cur_l = angka(seg_leads.get(k_str, seg_leads.get(idx_hit)), 0.0)
+                sh_v = angka(seg_shs.get(k_str, seg_shs.get(idx_hit)), 0.0) or max(11.0, angka(sg_hit.get("height"), 11.0))
+                gaps = max(1, int(round(sh_v / 11.0)) - 1)
+                new_l = round(max(0.0, cur_l - (need_reduce / gaps)), 3)
+                seg_leads[k_str if k_str in seg_leads else idx_hit] = 0.0 if new_l <= 0.005 else new_l
+                st_hit["seg_leadings"] = seg_leads
+                changed = True
+            elif angka(st_hit.get("leading"), 0.0) > 0.0005:
+                cur_l = angka(st_hit.get("leading"), 0.0)
+                sh_v = angka(st_hit.get("freeze_slot_h"), 0.0) or max(11.0, angka(sg_hit.get("height"), 11.0))
+                gaps = max(1, int(round(sh_v / 11.0)) - 1)
+                new_l = round(max(0.0, cur_l - (need_reduce / gaps)), 3)
+                st_hit["leading"] = 0.0 if new_l <= 0.005 else new_l
+                changed = True
+            elif angka(st_hit.get("tracking"), 0.0) > 0.0005:
+                st_hit["tracking"] = 0.0
+                changed = True
+            elif angka(st_hit.get("freeze_y"), 0.0) > 0.05:
+                st_hit["freeze_y"] = round(max(0.0, angka(st_hit.get("freeze_y"), 0.0) - need_reduce), 3)
+                changed = True
+            if changed:
+                b_hit["style"] = normal_gaya(b_hit.get("tipe") or b_hit.get("jenis", "paragraph"), st_hit)
+        if not changed:
+            break
+        body_retry = render_body(body_template, dok, multi_seg_ids=multi_seg_ids)
+        k_retry = _terapkan_dan_kompilasi(folder, dok, body_retry, meta, main_text=main_text)
+        if not k_retry.get("ok"):
+            break
+        k_akhir = k_retry
+    return k_akhir
+
+
 def _baris_blok_teks(blk, multi_seg_ids=None, izinkan_pecah=True):
     """Render satu blok teks beserta direktif spasi/break dan pembungkus #beku."""
     hasil = []
@@ -3001,7 +3298,7 @@ def _segmen_peta(mulai, akhir, penuh, lebar, atas_hal=None, bawah_hal=None, rint
     return hasil
 
 
-def _simpan_peta_tata_letak(workdir, pos, halaman=None):
+def _simpan_peta_tata_letak(workdir, pos, halaman=None, pdf_path=None):
     """Tulis layout_map.json presisi: kolom 2 hlm 1 selalu mulai di bawah abstrak/sitasi."""
     workdir = os.path.abspath(workdir)
     dok = muat_dokumen(workdir, tulis=False)
@@ -3084,13 +3381,13 @@ def _simpan_peta_tata_letak(workdir, pos, halaman=None):
                 entry["freeze_y"] = round(fy, 3)
             peta.append(entry)
 
-    pdf_path_map = os.path.join(workdir, "hasil.pdf")
+    pdf_path_map = pdf_path or os.path.join(workdir, "hasil.pdf")
     _pdf_words_cache = {}
     _pdf_doc_map = [None]
 
-    def _seg_punya_baris_pdf(h_p, kol_p, yy_p, hh_p):
+    def _muat_kata_pdf(h_p):
         if not os.path.isfile(pdf_path_map):
-            return True
+            return []
         if h_p not in _pdf_words_cache:
             try:
                 if _pdf_doc_map[0] is None:
@@ -3105,12 +3402,31 @@ def _simpan_peta_tata_letak(workdir, pos, halaman=None):
                 else:
                     _pdf_words_cache[h_p] = []
             except Exception:  # noqa: BLE001
-                return True
-        words_h = _pdf_words_cache.get(h_p) or []
+                _pdf_words_cache[h_p] = []
+        return _pdf_words_cache.get(h_p) or []
+
+    def _seg_punya_baris_pdf(h_p, kol_p, yy_p, hh_p):
+        if not os.path.isfile(pdf_path_map):
+            return True
+        words_h = _muat_kata_pdf(h_p)
         x0_m, x0_x = (70.0, 295.0) if kol_p == 1 else (298.0, 525.0)
         y_lo = float(yy_p) - 2.0
         y_hi = min(float(yy_p) + float(hh_p) + 2.5, 765.0)
         return any(x0_m <= w0 <= x0_x and y_lo <= w3 <= y_hi and w1 >= y_lo - 10.0 for w0, w1, w3 in words_h)
+
+    def _pangkas_bawah_seg_pdf(h_p, kol_p, yy_p, hh_p):
+        if not os.path.isfile(pdf_path_map):
+            return hh_p
+        words_h = _muat_kata_pdf(h_p)
+        if not words_h:
+            return hh_p
+        x0_m, x0_x = (70.0, 295.0) if kol_p == 1 else (298.0, 525.0)
+        y_lo = float(yy_p) - 2.0
+        y_hi = min(float(yy_p) + float(hh_p) + 2.5, bawah_hal.get(h_p, BAWAH_KOLOM) + 2.5)
+        w3s = [w3 for w0, w1, w3 in words_h if x0_m <= w0 <= x0_x and y_lo <= w3 <= y_hi and w1 >= float(yy_p) - 2.5]
+        if w3s and max(w3s) < float(yy_p) + float(hh_p) - 3.5:
+            return max(11.0, round(max(w3s) - float(yy_p), 3))
+        return hh_p
 
     try:
         # Indeks penanda awal/akhir fragmen #pf/#pe dari Typst
@@ -3297,6 +3613,13 @@ def _simpan_peta_tata_letak(workdir, pos, halaman=None):
                 nonempty_seg = [sg for sg in seg if _seg_punya_baris_pdf(sg[0], sg[1], sg[2], sg[3])]
                 if nonempty_seg:
                     seg = nonempty_seg
+            if os.path.isfile(pdf_path_map) and seg:
+                trimmed_seg = []
+                for idx_sg, (h, kol, yy, hh) in enumerate(seg):
+                    if idx_sg < len(seg) - 1 or yy + hh >= bawah_hal.get(h, BAWAH_KOLOM) - 1.0:
+                        hh = _pangkas_bawah_seg_pdf(h, kol, yy, hh)
+                    trimmed_seg.append((h, kol, yy, hh))
+                seg = trimmed_seg
             for i, (h, kol, yy, hh) in enumerate(seg):
                 entry = {"id": bid, "type": jenis, "label": label,
                          "pm": pm or pf_pm, "page": h, "printed_page": awal + h - 1,
@@ -3847,10 +4170,15 @@ def aksi_update(folder, data):
         hasil = ruang_kerja(folder, paksa_kompilasi=False)
         hasil["halaman_berubah"] = []
         return hasil
-    body_baru = body if blok.get("jenis") == "meta" else render_body(body, dok, multi_seg_ids=multi_seg_upd)
+    body_baru = body
+    if blok.get("jenis") != "meta":
+        _batasi_stretch_batas_halaman(dok, peta_lama, body, {bid}, pdf_path=os.path.join(folder, "hasil.pdf"))
+        body_baru = render_body(body, dok, multi_seg_ids=multi_seg_upd)
     k = _terapkan_dan_kompilasi(folder, dok, body_baru, meta)
     if not k.get("ok"):
         return k
+    if blok.get("jenis") != "meta":
+        _kalibrasi_luber_beku(folder, dok, body, meta, multi_seg_upd, {bid})
     # sinkronkan ulang model dari body hasil render
     dok = muat_dokumen(folder)
     _simpan_snapshot(folder, dok, baca_teks(os.path.join(folder, "body.typ")),
@@ -5056,13 +5384,23 @@ def _terapkan_prapindah_split_segmen(folder, body, dok, meta, multi_seg_ids, def
         bid = str(e.get("block_id") or e.get("id") or "")
         st_e = e.get("style") if isinstance(e.get("style"), dict) else {}
         src_id = bid if bid in split_sources else split_new_to_src.get(bid)
-        if not src_id or hitung_seg.get(src_id, 0) <= 1:
+        if not src_id:
             continue
         sp_info = split_sources.get(src_id) or {}
         fx_b = angka(sp_info.get("fx_base"), 0.0)
         fy_b = angka(sp_info.get("fy_base"), 0.0)
-        if ("freeze_x" in st_e and abs(angka(st_e.get("freeze_x")) - fx_b) > 0.05) or (
-                "freeze_y" in st_e and abs(angka(st_e.get("freeze_y")) - fy_b) > 0.05):
+        needs_mid_move = (
+            ("freeze_x" in st_e and abs(angka(st_e.get("freeze_x")) - fx_b) > 0.05)
+            or ("freeze_y" in st_e and abs(angka(st_e.get("freeze_y")) - fy_b) > 0.05)
+        ) and hitung_seg.get(src_id, 0) > 1
+        seg_leads_e = st_e.get("seg_leadings") or {}
+        needs_mid_stretch = (
+            abs(angka(st_e.get("leading"))) > 0.0005
+            or any(abs(angka(v)) > 0.0005 for v in seg_leads_e.values())
+            or abs(angka(st_e.get("tracking"))) > 0.0005
+            or angka(st_e.get("freeze_w")) > 1.0
+        )
+        if needs_mid_move or needs_mid_stretch:
             moved_split_ids.add(bid)
 
     main_typ = os.path.join(folder, "main.typ")
@@ -5092,7 +5430,7 @@ def _terapkan_prapindah_split_segmen(folder, body, dok, meta, multi_seg_ids, def
                 dok_mid = json.loads(json.dumps(dok, ensure_ascii=False))
                 dok_mid["body_hash"] = hash_teks(body_mid)
                 tulis_json(os.path.join(tmpd, NAMA_DOKUMEN), dok_mid)
-                res_mid = _simpan_peta_tata_letak(tmpd, pos_mid)
+                res_mid = _simpan_peta_tata_letak(tmpd, pos_mid, pdf_path=cand_pdf)
                 peta_mid = (res_mid or {}).get("peta")
                 if peta_mid:
                     pdf_mid = cand_pdf
@@ -5240,19 +5578,51 @@ def _aplikasi_edits_dan_splits_memori(folder, dok, body, meta, peta_lama, delete
             if e.get("text") is not None:
                 (blok.get("src") or {}).pop("seg_pieces", None)
 
+        peta_eff = peta_mid or peta_lama
+        hitung_seg_eff = {}
+        for seg in ((peta_eff or {}).get("blocks") or []):
+            sid_s = seg.get("id")
+            if sid_s:
+                hitung_seg_eff[sid_s] = hitung_seg_eff.get(sid_s, 0) + 1
+
         blok_by_id = {b.get("id"): b for b in dok.get("blocks", []) if b.get("id")}
         for bid in edited_ids:
-            if bid in dipecah_ids or bid in split_new_ids:
-                continue
             blk_ed = blok_by_id.get(bid)
-            if blk_ed:
-                _auto_slot_h_beku(blk_ed, st_lama_map.get(bid), peta_lama, hitung_seg)
+            if not blk_ed:
+                continue
+            if bid in dipecah_ids or bid in split_new_ids:
+                if peta_mid and hitung_seg_eff.get(bid) == 1:
+                    st_ed = dict(blk_ed.get("style") or {})
+                    is_fz = (
+                        bool(st_ed.get("frozen"))
+                        or bool(st_ed.get("unlocked_in_freeze"))
+                        or abs(angka(st_ed.get("freeze_x"))) > 0.05
+                        or abs(angka(st_ed.get("freeze_y"))) > 0.05
+                        or angka(st_ed.get("freeze_w")) > 1.0
+                    )
+                    needs_slot = is_fz and (
+                        abs(angka(st_ed.get("leading"))) > 0.0005
+                        or abs(angka(st_ed.get("tracking"))) > 0.0005
+                        or abs(angka(st_ed.get("freeze_x"))) > 0.05
+                        or abs(angka(st_ed.get("freeze_y"))) > 0.05
+                        or angka(st_ed.get("freeze_w")) > 1.0
+                    )
+                    seg_mid = next((s for s in (peta_mid.get("blocks") or []) if s.get("id") == bid), None)
+                    if needs_slot and seg_mid and angka(seg_mid.get("height"), 0.0) > 1.0:
+                        mid_h = round(clamp(angka(seg_mid.get("height"), 0.0), 11.0, 760.0), 3)
+                        cur_slot = angka(st_ed.get("freeze_slot_h"), 0.0)
+                        if cur_slot <= 1.0 or abs(cur_slot - mid_h) > 1.5:
+                            st_ed["freeze_slot_h"] = mid_h
+                            blk_ed["style"] = normal_gaya(blk_ed.get("tipe") or blk_ed.get("jenis", "paragraph"), st_ed)
+                continue
+            _auto_slot_h_beku(blk_ed, st_lama_map.get(bid), peta_lama, hitung_seg)
 
         if not metadata_only:
             if peta_mid and moved_split_ids:
                 _siapkan_seg_pieces_dok(folder, dok, peta_mid, kandidat_ids=moved_split_ids,
                                         hasil_pdf=pdf_mid)
             _siapkan_seg_pieces_dok(folder, dok, peta_lama)
+        _batasi_stretch_batas_halaman(dok, peta_eff, body, edited_ids, pdf_path=pdf_mid or os.path.join(folder, "hasil.pdf"))
     finally:
         if tmpd_mid:
             shutil.rmtree(tmpd_mid, ignore_errors=True)
@@ -5263,6 +5633,7 @@ def _aplikasi_edits_dan_splits_memori(folder, dok, body, meta, peta_lama, delete
         "hasil_split": hasil_split,
         "dipecah_ids": dipecah_ids,
         "multi_seg_ids": multi_seg_ids,
+        "edited_ids": edited_ids,
         "jumlah_ubah": jumlah_ubah,
         "meta_penting": meta_penting,
         "meta_halaman1": meta_halaman1,
@@ -5317,7 +5688,15 @@ def aksi_save(folder, data):
             dipindah.extend(ids)
             jumlah_ubah += 1
 
-    # 2-3) Hapus, edit, split & persiapan segmen beku (shared dengan aksi_preview).
+    # 2) Terapkan kaki_naik / header_naik lebih dulu agar _batasi_stretch_batas_halaman memakai batas baru.
+    body, ubah_kaki = _terapkan_kaki_body(body, kaki_naik)
+    if ubah_kaki:
+        jumlah_ubah += 1
+    body, ubah_kepala = _terapkan_kepala_body(body, header_naik)
+    if ubah_kepala:
+        jumlah_ubah += 1
+
+    # 3) Hapus, edit, split & persiapan segmen beku (shared dengan aksi_preview).
     res_app = _aplikasi_edits_dan_splits_memori(
         folder, dok, body, meta, peta_lama, deletes, edits, splits,
         metadata_only=metadata_only, kunci_meta=kunci_meta,
@@ -5334,15 +5713,9 @@ def aksi_save(folder, data):
     dihapus.extend(hapus)
     dilewati.extend(res_app["dilewati"])
 
-    # 4) Terapkan crops gambar dan kaki-naik
+    # 4) Terapkan crops gambar
     ubah_crop = _terapkan_crops_memori(dok, crops)
     jumlah_ubah += ubah_crop
-    body, ubah_kaki = _terapkan_kaki_body(body, kaki_naik)
-    if ubah_kaki:
-        jumlah_ubah += 1
-    body, ubah_kepala = _terapkan_kepala_body(body, header_naik)
-    if ubah_kepala:
-        jumlah_ubah += 1
 
     main_lama = baca_teks(os.path.join(folder, "main.typ"))
     main_baru, ubah_hf = _terapkan_header_footer_main(main_lama, header_shift=header_shift, footer_shift=footer_shift)
@@ -5364,9 +5737,12 @@ def aksi_save(folder, data):
         src = b.get("src", {})
         src.pop("baru", None)
         src.pop("insert_after", None)
-    k = _terapkan_dan_kompilasi(folder, dok, body_final, meta, main_text=(main_baru if ubah_hf else None))
+    main_text_param = main_baru if ubah_hf else None
+    k = _terapkan_dan_kompilasi(folder, dok, body_final, meta, main_text=main_text_param)
     if not k.get("ok"):
         return k
+    if not metadata_only:
+        _kalibrasi_luber_beku(folder, dok, body, meta, multi_seg_ids, res_app.get("edited_ids") or set(), main_text=main_text_param)
     # Bersihkan penanda hapus setelah baris benar-benar hilang dari body.
     dok.pop("dihapus_pm", None)
     dok.pop("dihapus_pf", None)
@@ -5430,6 +5806,8 @@ def aksi_preview(folder, data):
             mv.get("position") or mv.get("posisi"), mv.get("placement"))
         if not ok:
             return {"ok": False, "galat": galat}
+    body, _ = _terapkan_kaki_body(body, kaki_naik)
+    body, _ = _terapkan_kepala_body(body, header_naik)
     res_app = _aplikasi_edits_dan_splits_memori(
         folder, dok, body, meta, peta_lama, deletes, edits, splits,
         metadata_only=metadata_only, kunci_meta=kunci_meta,
@@ -5439,8 +5817,6 @@ def aksi_preview(folder, data):
     meta = res_app["meta"]
     multi_seg_ids = res_app["multi_seg_ids"]
     _terapkan_crops_memori(dok, crops)
-    body, _ = _terapkan_kaki_body(body, kaki_naik)
-    body, _ = _terapkan_kepala_body(body, header_naik)
 
     body_final = body if metadata_only else render_body(body, dok, multi_seg_ids=multi_seg_ids)
     for b in dok.get("blocks", []):

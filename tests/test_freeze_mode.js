@@ -755,7 +755,339 @@ function findBoxes(h, bid) {
     assert(h.fetchCalls.some(c => c.url.includes('save_workspace')), 'Multi-seg s-handle stretch must trigger auto-render');
   }
 
-  console.log('Freeze & Preview mode: 14 JavaScript regression scenarios passed');
+  // 15. Smart Stretch near footer (11pt room) clamps +33pt to +11pt, blocks further down-drag, allows shrink up
+  {
+    const h = createHarness();
+    const S = loadSampleWorkspace(h);
+    h.ctx.applyWorkspaceState({
+      versi: 'v1',
+      halaman: 1,
+      halaman_awal: 1,
+      blocks: [
+        { id: 'p-near', jenis: 'paragraph', judul: 'NearFooter', text: 'Paragraph ending eleven points above footer.', style: { freeze_x: 0, freeze_y: 0 } }
+      ],
+      layout_map: {
+        halaman: 1,
+        halaman_awal: 1,
+        blocks: [
+          { id: 'p-near', type: 'paragraph', label: 'NearFooter', page: 1, column: 2, span: 'column', x: 305.14, y: 652.4, width: 213.6, height: 99.0 }
+        ]
+      }
+    }, false);
+    h.elementsById.get('btn-freeze-layout').dispatch('click');
+    findBox(h, 'p-near').dispatch('pointerdown', { clientX: 350, clientY: 670 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 670 });
+
+    // 9 lines (99pt, 8 gaps), 11pt free above 762.4 -> dragging +33pt must clamp to +11pt (leading = 11/8 = 1.375)
+    findBox(h, 'p-near').dispatch('pointerdown', { clientX: 350, clientY: 670 });
+    h.windowMock.dispatch('pointermove', { clientX: 350, clientY: 703 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 703 });
+
+    let st = S.draft.edits['p-near'].style;
+    assert.strictEqual(st.leading, 1.375, 'Smart Stretch +33pt near footer must clamp to available +11pt (leading=1.375)');
+    assert.strictEqual(st.freeze_slot_h, 99, 'Clamped stretch must lock freeze_slot_h=99');
+
+    // Now bottom is flush at 762.4 -> pulling down +22pt more must clamp to 0pt change
+    findBox(h, 'p-near').dispatch('pointerdown', { clientX: 350, clientY: 670 });
+    h.windowMock.dispatch('pointermove', { clientX: 350, clientY: 692 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 692 });
+
+    st = S.draft.edits['p-near'].style;
+    assert.strictEqual(st.leading, 1.375, 'Stretching down when already at 762.4 must not exceed footer');
+
+    // Pulling upward -11pt must shrink back to leading=0
+    findBox(h, 'p-near').dispatch('pointerdown', { clientX: 350, clientY: 670 });
+    h.windowMock.dispatch('pointermove', { clientX: 350, clientY: 659 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 659 });
+
+    st = S.draft.edits['p-near'].style;
+    assert.strictEqual(st.leading, 0, 'Shrinking upward -11pt from footer must restore leading=0');
+  }
+
+  // 16. Footer, below-object, and kaki_naik guards hold on aggressive (+50pt) drag, 's' handle, and object above
+  {
+    const h = createHarness();
+    const S = loadSampleWorkspace(h);
+    h.ctx.applyWorkspaceState({
+      versi: 'v1',
+      halaman: 1,
+      halaman_awal: 1,
+      blocks: [
+        { id: 'p-flush', jenis: 'paragraph', judul: 'FlushFooter', text: 'Paragraph flush at footer.', style: { freeze_x: 0, freeze_y: 0 } },
+        { id: 'p-above', jenis: 'paragraph', judul: 'AboveObj', text: 'Two lines directly above figure.', style: { freeze_x: 0, freeze_y: 0 } },
+        { id: 'fig-004', jenis: 'figure', nomor: 4, judul: 'Figure 4', text: 'Cap', style: { freeze_x: 0, freeze_y: 0, span: 'page' } },
+        { id: 'p-kaki', jenis: 'paragraph', judul: 'AboveKaki', text: 'Paragraph at raised kaki_naik limit.', style: { freeze_x: 0, freeze_y: 0 } }
+      ],
+      layout_map: {
+        halaman: 1,
+        halaman_awal: 1,
+        blocks: [
+          { id: 'p-above', type: 'paragraph', label: 'AboveObj', page: 1, column: 2, span: 'column', x: 305.14, y: 542.4, width: 213.6, height: 22.0 },
+          { id: 'fig-004', type: 'figure', label: 'Figure 4', nomor: 4, page: 1, column: 0, span: 'page', x: 76.54, y: 570.0, width: 442.2, height: 80.0 },
+          { id: 'p-flush', type: 'paragraph', label: 'FlushFooter', page: 1, column: 2, span: 'column', x: 305.14, y: 663.4, width: 213.6, height: 99.0 },
+          { id: 'p-kaki', type: 'paragraph', label: 'AboveKaki', page: 1, column: 1, span: 'column', x: 76.54, y: 641.4, width: 213.6, height: 99.0 }
+        ]
+      }
+    }, false);
+    h.elementsById.get('btn-freeze-layout').dispatch('click');
+
+    // A) Flush at footer: aggressive vertical drag +50pt must NOT fall through to freeze_y=50 and must clamp leading change to 0
+    findBox(h, 'p-flush').dispatch('pointerdown', { clientX: 350, clientY: 680 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 680 });
+    findBox(h, 'p-flush').dispatch('pointerdown', { clientX: 350, clientY: 680 });
+    h.windowMock.dispatch('pointermove', { clientX: 350, clientY: 730 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 730 });
+    assert.strictEqual(h.ctx.draftChangeCount(), 0, 'Aggressive +50pt drag when flush at footer must neither stretch nor push freeze_y past footer');
+
+    // B) Single-seg 's' handle at footer (+22pt) must also clamp cleanly
+    h.ctx.onBoxHandleDown({ button: 0, clientX: 350, clientY: 762 }, findBox(h, 'p-flush'), 's');
+    h.windowMock.dispatch('pointermove', { clientX: 350, clientY: 784 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 784 });
+    assert.strictEqual(h.ctx.draftChangeCount(), 0, 's-handle +22pt when flush at footer must be blocked without draft edit');
+
+    // C) Paragraph directly above Figure 4 (542.4+22=564.4 vs fig top 570): +22pt must clamp to 0pt
+    findBox(h, 'p-above').dispatch('pointerdown', { clientX: 350, clientY: 550 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 550 });
+    findBox(h, 'p-above').dispatch('pointerdown', { clientX: 350, clientY: 550 });
+    h.windowMock.dispatch('pointermove', { clientX: 350, clientY: 572 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 572 });
+    assert.strictEqual(h.ctx.draftChangeCount(), 0, 'Smart Stretch directly above figure must not overlap below object');
+
+    // D) Positive kaki_naik[1]=2 raises limit to 740.4 -> p-kaki (641.4+99=740.4) must clamp +22pt to 0
+    S.draft.kaki_naik[1] = 2;
+    findBox(h, 'p-kaki').dispatch('pointerdown', { clientX: 120, clientY: 660 });
+    h.windowMock.dispatch('pointerup', { clientX: 120, clientY: 660 });
+    findBox(h, 'p-kaki').dispatch('pointerdown', { clientX: 120, clientY: 660 });
+    h.windowMock.dispatch('pointermove', { clientX: 120, clientY: 682 });
+    h.windowMock.dispatch('pointerup', { clientX: 120, clientY: 682 });
+    assert.strictEqual(S.draft.edits['p-kaki'], undefined, 'Positive kaki_naik must constrain bottom stretch limit to 740.4');
+  }
+
+  // 17. Real browser cases: PDF.js tight bottom (+0.62pt padding on 1-line gap), Cut Mode clearing stale freeze_slot_h, non-11pt-aligned 's' handle, and negative kaki_naik
+  {
+    const h = createHarness();
+    const S = loadSampleWorkspace(h);
+    h.ctx.applyWorkspaceState({
+      versi: 'v1',
+      halaman: 1,
+      halaman_awal: 1,
+      blocks: [
+        { id: 'p-055', jenis: 'paragraph', judul: 'P055', text: 'First cut part words. Second part after cut fills gap below.', style: { freeze_x: 0, freeze_y: 0, freeze_slot_h: 275, leading: 0.5 } }
+      ],
+      layout_map: {
+        halaman: 1,
+        halaman_awal: 1,
+        blocks: [
+          // Server padded height=275.0 (to 762.4) while PDF.js real text ends 1 line early at bottom=752.02
+          { id: 'p-055', type: 'paragraph', label: 'P055', page: 1, column: 2, span: 'column', x: 305.14, y: 487.4, width: 213.6, height: 275.0 }
+        ]
+      }
+    }, false);
+    // 17a: Simulate PDF.js extracted lines ending at bottom=752.02 (1 line short of 762.4 -> availDown=10.38pt)
+    const linesPdf = [];
+    for (let i = 0; i < 24; i++) {
+      const top = 487.4 + i * 11.0;
+      const bottom = top + 11.62; // includes PDF.js +0.62pt padding
+      linesPdf.push({ top, bottom, base: top + 8.8 });
+    }
+    S.pageTextLines[1] = { 1: [], 2: linesPdf };
+    h.ctx.rebuildAllOverlays();
+    h.elementsById.get('btn-freeze-layout').dispatch('click');
+    findBox(h, 'p-055').dispatch('pointerdown', { clientX: 350, clientY: 510 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 510 });
+
+    // Even with stale server height=275 & +0.62pt PDF.js padding (availDown=10.38pt), +11pt downward stretch MUST succeed!
+    // Clear stale server leading/freeze_slot_h mismatch to test tight PDF.js path cleanly as p-055a / fresh block
+    S.blocks[0].style = { freeze_x: 0, freeze_y: 0 };
+    h.ctx.rebuildAllOverlays();
+    findBox(h, 'p-055').dispatch('pointerdown', { clientX: 350, clientY: 510 });
+    h.windowMock.dispatch('pointermove', { clientX: 350, clientY: 521 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 521 });
+    assert(S.draft.edits['p-055'] && S.draft.edits['p-055'].style.leading > 0, 'PDF.js 1-line gap with +0.62pt padding (availDown=10.38pt) must allow +11pt downward stretch');
+
+    // 17b: Cut Mode on previously frozen/stretched block (freeze_slot_h=275, leading=0.5) must clear stale slot/leading & allow downward stretch + non-aligned 's' handle
+    S.draft.edits = {};
+    S.blocks[0].style = { freeze_x: 0, freeze_y: 0, freeze_slot_h: 275, leading: 0.5 };
+    S.blocks[0].text = 'One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen.';
+    S.layoutSegments = [{ id: 'p-055', type: 'paragraph', label: 'P055', page: 1, column: 2, span: 'column', x: 305.14, y: 487.9, width: 213.6, height: 275.0 }];
+    S.pageTextLines = {};
+    h.ctx.rebuildAllOverlays();
+    h.ctx.executeVisualSplit('p-055', 0.5, false, {
+      boxEl: findBox(h, 'p-055'),
+      cutTarget: { snappedYPt: 652.9, totalLines: 25 }
+    });
+    const newId = S.draft.splits[0].new_id;
+    assert.strictEqual(h.ctx.getEffectiveBlock('p-055').style.freeze_slot_h, 0, 'Local split must clear stale freeze_slot_h on upper half');
+    assert.strictEqual(h.ctx.getEffectiveBlock(newId).style.freeze_slot_h, 0, 'Local split must clear stale freeze_slot_h on lower half');
+
+    // Unlock p-055 and stretch downward +22pt (room down to 762.4 is 762.4 - (487.9 + 165) = 109.5pt)
+    findBox(h, 'p-055').dispatch('pointerdown', { clientX: 350, clientY: 510 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 510 });
+    findBox(h, 'p-055').dispatch('pointerdown', { clientX: 350, clientY: 510 });
+    h.windowMock.dispatch('pointermove', { clientX: 350, clientY: 532 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 532 });
+    assert(S.draft.edits['p-055'] && S.draft.edits['p-055'].style.leading > 1.0, 'Cut upper half must stretch downward smoothly');
+
+    // Non-11pt-aligned origTop (487.9): 's' handle pull +11pt must NOT truncate to 0pt
+    const leadBeforeHandle = S.draft.edits['p-055'].style.leading;
+    h.ctx.onBoxHandleDown({ button: 0, clientX: 350, clientY: 675 }, findBox(h, 'p-055'), 's');
+    h.windowMock.dispatch('pointermove', { clientX: 350, clientY: 686 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 686 });
+    assert(S.draft.edits['p-055'].style.leading > leadBeforeHandle, 'Non-11pt-aligned s-handle downward stretch must increase leading');
+
+    // 17c: Negative kaki_naik[1] = -1 drops limit to 773.4 -> block at bottom=762.4 can stretch +11pt down
+    S.draft.edits = {};
+    S.blocks = [{ id: 'p-neg', jenis: 'paragraph', judul: 'PNeg', text: 'Nine lines flush at 762.4.', style: { freeze_x: 0, freeze_y: 0 } }];
+    S.layoutSegments = [{ id: 'p-neg', type: 'paragraph', label: 'PNeg', page: 1, column: 2, span: 'column', x: 305.14, y: 663.4, width: 213.6, height: 99.0 }];
+    S.draft.kaki_naik[1] = -1;
+    h.ctx.rebuildAllOverlays();
+    findBox(h, 'p-neg').dispatch('pointerdown', { clientX: 350, clientY: 680 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 680 });
+    findBox(h, 'p-neg').dispatch('pointerdown', { clientX: 350, clientY: 680 });
+    h.windowMock.dispatch('pointermove', { clientX: 350, clientY: 691 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 691 });
+    assert(S.draft.edits['p-neg'] && S.draft.edits['p-neg'].style.leading === 1.375, 'Negative kaki_naik=-1 must allow +11pt stretch below 762.4');
+  }
+
+  // 18. Stubborn p-055 (~276pt bottom of col) scenarios:
+  //     (a) frozen multi-seg with 1-line PDF gap trims to 264pt and allows seg 0 +11pt stretch
+  //     (b) Cut Mode near bottom of page 1 must not emit a bogus ghost sliver or lock single-seg stretch
+  //     (c) Truly flush 25-line block (availDown=0) blocks downward stretch cleanly, allows 'n' handle inward resize without tracking drift, and unlocks with kaki_naik=-1
+  {
+    const h = createHarness();
+    const S = loadSampleWorkspace(h);
+    const fullText = Array.from({ length: 45 }, (_, i) => `Word${i + 1}`).join(' ') + '.';
+    const lines24 = [];
+    for (let i = 0; i < 24; i++) {
+      const top = 487.4 + i * 11.0;
+      lines24.push({ top, bottom: top + 11.62, base: top + 8.8 });
+    }
+    const linesTail2 = [
+      { top: 102.4, bottom: 114.02, base: 111.2 },
+      { top: 113.4, bottom: 125.02, base: 122.2 }
+    ];
+
+    // 18a: Frozen multi-seg with stale server seg_slot_hs['0']=275 & PDF.js 24 lines (bottom=752.02 -> 1-line gap)
+    h.ctx.applyWorkspaceState({
+      versi: 'v1',
+      halaman: 2,
+      halaman_awal: 828,
+      blocks: [
+        {
+          id: 'p-055',
+          jenis: 'paragraph',
+          judul: 'P055',
+          text: fullText,
+          style: { freeze_x: 0, freeze_y: 0, seg_slot_hs: { '0': 275, '1': 22 } }
+        }
+      ],
+      layout_map: {
+        halaman: 2,
+        halaman_awal: 828,
+        blocks: [
+          { id: 'p-055', type: 'paragraph', label: 'P055', page: 1, column: 2, span: 'column', x: 305.14, y: 487.4, width: 213.6, height: 275.0, segment: 0, frozen: true, freeze_x: 0, freeze_y: 0 },
+          { id: 'p-055', type: 'paragraph', label: 'P055', page: 2, column: 1, span: 'column', x: 76.54, y: 102.4, width: 213.6, height: 22.0, segment: 1, frozen: true, freeze_x: 0, freeze_y: 0 }
+        ]
+      }
+    }, false);
+    S.pageTextLines = { 1: { 1: [], 2: lines24 }, 2: { 1: linesTail2, 2: [] } };
+    h.ctx.rebuildAllOverlays();
+    const reconA = h.ctx.getReconstructedSegments().filter(s => s.id === 'p-055');
+    assert(reconA[0].height < 266, `Frozen seg 0 with 24 PDF lines must trim below 266pt, got ${reconA[0].height}`);
+
+    h.elementsById.get('btn-freeze-layout').dispatch('click');
+    const seg0BoxA = findBoxes(h, 'p-055').find(el => Number(el.dataset.page) === 1);
+    seg0BoxA.dispatch('pointerdown', { clientX: 350, clientY: 520 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 520 });
+    seg0BoxA.dispatch('pointerdown', { clientX: 350, clientY: 520 });
+    h.windowMock.dispatch('pointermove', { clientX: 350, clientY: 531 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 531 });
+    assert(
+      S.draft.edits['p-055']?.style?.seg_leadings?.['0'] > 0,
+      `Multi-seg p-055 seg 0 +11pt stretch must succeed over stale height=275, got ${JSON.stringify(S.draft.edits['p-055'])}`
+    );
+
+    // 18b: Cut p-055 at bottom of page 1 (cut_y = 751.62) when server had padded height=275 & leading=-0.5
+    S.draft.edits = {};
+    S.draft.splits = [];
+    S._localSplitTexts = {};
+    S._localSplitStyles = {};
+    S._localSplitNewIds = {};
+    S.blocks = [
+      { id: 'p-055', jenis: 'paragraph', judul: 'P055', text: fullText, style: { freeze_x: 0, freeze_y: 0, leading: -0.5, freeze_slot_h: 275 } }
+    ];
+    S.layoutSegments = [
+      { id: 'p-055', type: 'paragraph', label: 'P055', page: 1, column: 2, span: 'column', x: 305.14, y: 487.4, width: 213.6, height: 275.0, segment: 0, frozen: true, freeze_x: 0, freeze_y: 0 },
+      { id: 'p-055', type: 'paragraph', label: 'P055', page: 2, column: 1, span: 'column', x: 76.54, y: 102.4, width: 213.6, height: 22.0, segment: 1, frozen: true, freeze_x: 0, freeze_y: 0 }
+    ];
+    S.pageTextLines = { 1: { 1: [], 2: lines24 }, 2: { 1: linesTail2, 2: [] } };
+    h.ctx.rebuildAllOverlays();
+    const boxP1 = findBoxes(h, 'p-055').find(el => Number(el.dataset.page) === 1);
+    h.ctx.executeVisualSplit('p-055', 0.9, false, {
+      boxEl: boxP1,
+      cutTarget: { snappedYPt: 751.62, totalLines: 26 }
+    });
+    const newSplitId = S.draft.splits[0].new_id;
+    const p1RightGhost = S.layoutSegments.filter(s => s.id === newSplitId && Number(s.page) === 1);
+    assert.strictEqual(p1RightGhost.length, 0, 'Cut at page 1 bottom must not create a bogus ghost sliver of lower half on page 1');
+
+    // Unlock p-055 and stretch +11pt down
+    const p55CutBox = findBoxes(h, 'p-055').find(el => Number(el.dataset.page) === 1);
+    p55CutBox.dispatch('pointerdown', { clientX: 350, clientY: 520 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 520 });
+    p55CutBox.dispatch('pointerdown', { clientX: 350, clientY: 520 });
+    h.windowMock.dispatch('pointermove', { clientX: 350, clientY: 531 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 531 });
+    assert(S.draft.edits['p-055']?.style?.leading > 0, 'Cut upper half of p-055 must stretch +11pt cleanly into 1-line gap');
+
+    // 18c: Truly bottom-flush 25-line block (275pt at 762.4pt): downward drag stays clamped, 'n' handle moves top inward safely without tracking drift, kaki_naik=-1 unlocks +11pt down
+    const lines25 = [];
+    for (let i = 0; i < 25; i++) {
+      const top = 487.4 + i * 11.0;
+      lines25.push({ top, bottom: top + 11.62, base: top + 8.8 });
+    }
+    S.draft.edits = {};
+    S.draft.splits = [];
+    S._localSplitTexts = {};
+    S._localSplitStyles = {};
+    S._localSplitNewIds = {};
+    h.ctx.applyWorkspaceState({
+      versi: 'v1',
+      halaman: 1,
+      halaman_awal: 828,
+      blocks: [{ id: 'p-055-flush', jenis: 'paragraph', judul: 'P055Flush', text: fullText, style: { freeze_x: 0, freeze_y: 0 } }],
+      layout_map: {
+        halaman: 1,
+        halaman_awal: 828,
+        blocks: [{ id: 'p-055-flush', type: 'paragraph', label: 'P055Flush', page: 1, column: 2, span: 'column', x: 305.14, y: 487.4, width: 213.6, height: 275.0 }]
+      }
+    }, false);
+    S.pageTextLines = { 1: { 1: [], 2: lines25 } };
+    h.ctx.rebuildAllOverlays();
+    findBox(h, 'p-055-flush').dispatch('pointerdown', { clientX: 350, clientY: 520 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 520 });
+    findBox(h, 'p-055-flush').dispatch('pointerdown', { clientX: 350, clientY: 520 });
+    h.windowMock.dispatch('pointermove', { clientX: 350, clientY: 531 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 531 });
+    assert.strictEqual(S.draft.edits['p-055-flush'], undefined, 'Truly flush 25-line p-055 must block downward stretch above footer');
+
+    h.ctx.onBoxHandleDown({ button: 0, clientX: 350, clientY: 487.4 }, findBox(h, 'p-055-flush'), 'n');
+    h.windowMock.dispatch('pointermove', { clientX: 350, clientY: 498.4 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 498.4 });
+    const nSt = S.draft.edits['p-055-flush']?.style;
+    assert(nSt && Math.abs(nSt.freeze_y - 11.0) <= 0.1 && nSt.leading < 0, 'n-handle inward resize must shift freeze_y=+11 & compress leading while keeping bottom anchored');
+    assert.strictEqual(nSt.tracking, 0, 'Pure vertical n-handle resize must not mutate tracking');
+
+    S.draft.edits = {};
+    S.draft.kaki_naik[1] = -1;
+    h.ctx.rebuildAllOverlays();
+    findBox(h, 'p-055-flush').dispatch('pointerdown', { clientX: 350, clientY: 520 });
+    h.windowMock.dispatch('pointermove', { clientX: 350, clientY: 531 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 531 });
+    assert(S.draft.edits['p-055-flush']?.style?.leading > 0, 'Lowering kaki_naik[1]=-1 must allow +11pt stretch on flush 275pt block');
+  }
+
+  console.log('Freeze & Preview mode: 18 JavaScript regression scenarios passed');
 })().catch(err => {
   console.error(err);
   process.exit(1);
