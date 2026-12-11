@@ -2826,6 +2826,188 @@ class LayoutFixesTest(unittest.TestCase):
         self.assertTrue(stat2["alignment_pencarian"]["lulus"], stat2["alignment_pencarian"])
         self.assertEqual(stat2["layout_terpilih"]["potongan"], [("putus", 2)])
 
+    def test_susun_teks_pindah_pita_before_consecutive_table_tempat_and_tunda(self):
+        body_dasar = (
+            "#kolom[\n"
+            "#pm(71);The coding matrix in Figure 4 shows how data were grouped into three "
+            "persuasive communication strategies derived from interview transcripts, "
+            "observation notes, and documentation.#pe(71)\n\n"
+            "]\n"
+            '#tabel(keputusan: "@K1@", penuh: true)[\n'
+            "  #table(columns: 2, [A], [B])\n"
+            "]\n"
+            "#kolom[\n"
+            "]\n"
+            '#tabel(keputusan: "@K2@", penuh: true)[\n'
+            "  #table(columns: 2, [C], [D])\n"
+            "]\n"
+            "#kolom[\n"
+            "#pm(72);Table 4 illustrates operationalization.#pe(72)\n\n"
+            "#pm(73);Figure 5 illustrates communication.#pe(73)\n"
+            "]\n"
+        )
+        kp_tempat = {
+            1: {
+                "jenis": "pindah_pita",
+                "mode": "belah_par",
+                "n_pm": 71,
+                "teks_baris": "persuasive communication strategies derived",
+            },
+            2: {"jenis": "tempat"},
+        }
+        res_tempat = engine.susun_teks(body_dasar, kp_tempat)
+        self.assertIn("#pe(71)#linebreak(justify: true)", res_tempat)
+        i_t1 = res_tempat.find('nomor: 1')
+        i_pf = res_tempat.find("#lanjutan[#pf(71, 1);persuasive communication strategies derived")
+        i_tbl2 = res_tempat.find('#tabel(keputusan: "tempat", nomor: 2')
+        self.assertGreater(i_pf, i_t1)
+        self.assertGreater(i_tbl2, i_pf)
+        seg_antara = res_tempat[res_tempat.find("]\n#kolom[\n", i_t1):i_tbl2]
+        self.assertIn("#lanjutan[#pf(71, 1);", seg_antara)
+        self.assertTrue(seg_antara.rstrip().endswith("]"))
+        self.assertEqual(res_tempat.count("["), res_tempat.count("]"))
+
+        kp_tunda = {
+            1: dict(kp_tempat[1]),
+            2: {"jenis": "tunda", "target": 73},
+        }
+        res_tunda = engine.susun_teks(body_dasar, kp_tunda)
+        i_lanj = res_tunda.find("#lanjutan[#pf(71, 1);persuasive communication strategies derived")
+        i_pm72 = res_tunda.find("#pm(72);")
+        i_t2_t = res_tunda.find('keputusan: "apung", nomor: 2')
+        i_pm73 = res_tunda.find("#pm(73);")
+        self.assertNotIn(-1, (i_lanj, i_pm72, i_t2_t, i_pm73))
+        self.assertLess(i_lanj, i_pm72)
+        self.assertLess(i_t2_t, i_pm73)
+        self.assertNotIn("]\n#kolom[\n", res_tunda[i_lanj:i_pm72])
+        self.assertEqual(res_tunda.count("["), res_tunda.count("]"))
+
+    def test_pindah_pita_atas_tabel_supports_putus_par_before_consecutive_table_and_kolom_lanjut(self):
+        body_consec = (
+            "#kolom[\n"
+            "#pm(1);Only ribbon paragraph.#pe(1)\n\n"
+            "]\n"
+            '#tabel(keputusan: "@K1@", penuh: true)[\n'
+            "  #table(columns: 2, [A], [B])\n"
+            "]\n"
+            "#kolom[\n"
+            "]\n"
+            '#tabel(keputusan: "@K2@", penuh: true)[\n'
+            "  #table(columns: 2, [C], [D])\n"
+            "]\n"
+            "#kolom[\n"
+            "#pm(2);After tables.#pe(2)\n"
+            "]\n"
+        )
+        res = engine.susun_teks(
+            body_consec,
+            {
+                1: {"jenis": "pindah_pita", "mode": "putus_par", "n_pm": 1, "teks_baris": ""},
+                2: {"jenis": "tempat"},
+            },
+        )
+        self.assertNotRegex(res, r"#kolom\[\s*\]")
+        self.assertLess(res.find('nomor: 1'), res.find("#pm(1);Only ribbon paragraph."))
+        self.assertLess(res.find("#pm(1);Only ribbon paragraph."), res.find('nomor: 2'))
+        self.assertEqual(res.count("["), res.count("]"))
+
+        body_lanjut = (
+            "#kolom[\n"
+            "#pm(10);Stay before.#pe(10)\n\n"
+            "#pm(11);Short ribbon paragraph.#pe(11)\n\n"
+            "]\n"
+            '#tabel(keputusan: "@K1@", penuh: true)[\n'
+            "  #table(columns: 2, [A], [B])\n"
+            "]\n"
+            "#kolom-lanjut[\n"
+            "#pm(12);Tail paragraph.#pe(12)\n"
+            "]\n"
+        )
+        res_lanjut = engine.pindah_pita_atas_tabel(body_lanjut, 1, "putus_par", 11, "")
+        self.assertLess(res_lanjut.find("#tabel("), res_lanjut.find("#pm(11);Short ribbon paragraph."))
+        self.assertLess(res_lanjut.find("#pm(11);Short ribbon paragraph."), res_lanjut.find("#pm(12);Tail paragraph."))
+        self.assertEqual(res_lanjut.count("["), res_lanjut.count("]"))
+
+    def test_calon_objek_ketat_prioritizes_column_deficit_page_over_earlier_non_column_issue(self):
+        body = (
+            '#kolom[\n#pm(1);Body.#pe(1)\n]\n'
+            '#gambar("media/fig1.png", lebar-word: 412.0pt, penuh: true, di-tempat: true, keputusan: "@K1@", nomor: 1, label: [Figure 1.], isi: [Cap 1])\n'
+            '#kolom[\n#pm(2);Middle.#pe(2)\n]\n'
+            '#gambar("media/fig2.png", lebar-word: 412.0pt, penuh: true, di-tempat: true, keputusan: "@K2@", nomor: 2, label: [Figure 2.], isi: [Cap 2])\n'
+        )
+        kp = {1: {"jenis": "tempat"}, 2: {"jenis": "tunda", "target": 3}}
+        pos = {
+            "objek-info-1": ((1, 322.0), 5, 76.535, 102.4),
+            "objek-info-2": ((2, 322.0), 16, 76.535, 102.4),
+        }
+        u = {
+            "halaman": 20,
+            "kolom": [
+                {"hal": 5, "kol": 0, "kurang": 0.0, "kosong": False, "baris_terlihat": 8},
+                {"hal": 5, "kol": 1, "kurang": 0.0, "kosong": False, "baris_terlihat": 8},
+                {"hal": 16, "kol": 0, "kurang": 0.0, "kosong": False, "baris_terlihat": 36},
+                {"hal": 16, "kol": 1, "kurang": 33.0, "kosong": False, "baris_terlihat": 34},
+            ],
+            "tunggal": [],
+            "grid": [],
+            "masalah": [
+                "Halaman 5 hanya berisi 8 baris teks per kolom di sekitar objek (min. 10)",
+                "Kolom kanan hlm fisik 16: sisa 33.00 pt (maks. 11 pt)",
+            ],
+        }
+        orig_awal = engine.HALAMAN_AWAL_CETAK[0]
+        try:
+            engine.HALAMAN_AWAL_CETAK[0] = None
+            with mock.patch.object(engine, "ukuran_gambar", return_value=(442.2, 322.0, 322.0, 1717)):
+                first = next(engine.calon_objek_ketat(body, kp, pos, u))
+        finally:
+            engine.HALAMAN_AWAL_CETAK[0] = orig_awal
+        self.assertNotEqual(first[2], kp[2])
+        self.assertEqual(first[1], kp[1])
+
+    def test_putuskan_objek_shrinks_figure_crossing_heading_when_table_on_heading_page(self):
+        body_dasar = (
+            '#import "/template_jurnal.typ": *\n'
+            "#kolom[\n"
+            "#pm(70);Intro paragraph.#pe(70)\n\n"
+            "]\n"
+            '#tabel(jumlah-kolom: 4, penuh: true, di-tempat: true, keputusan: "@K1@", label: [Table 4.], isi: [Cap T])[\n'
+            "  #table(columns: 2, [A], [B])\n"
+            "]\n"
+            "#kolom[\n"
+            "#pm(74);Body paragraph before figure.#pe(74)\n\n"
+            '#gambar("media/fig5.png", lebar-word: 412.0pt, penuh: true, di-tempat: true, keputusan: "@K2@", label: [Figure 5.], isi: [Cap F])\n'
+            "= #pm(75);CONCLUSION#pe(75)\n"
+            "#pm(76);Closing text.#pe(76)\n"
+            "]\n"
+        )
+        keputusan = {1: {"jenis": "tempat"}, 2: {"jenis": "tunda", "target": 75}}
+        peta_objek = [(1, 70, 74), (2, 74, 75)]
+        pos_mock = {
+            "objek-posisi-1": ("posisi", 16, 76.535, 102.4),
+            "objek-info-1": ([1, 238.0], 16, 76.535, 102.4),
+            "objek-akhir-1": ("akhir", 16, 76.535, 340.4),
+            "objek-posisi-2": ("posisi", 17, 76.535, 102.4),
+            "objek-info-2": ([2, 322.0], 17, 76.535, 102.4),
+            "pm-70": (70, 15, 76.535, 500.0),
+            "pm-74": (74, 16, 76.535, 450.0),
+            "pm-75": (75, 16, 76.535, 650.2),
+            "pm-76": (76, 16, 76.535, 661.2),
+        }
+        with tempfile.TemporaryDirectory(dir=BASE, prefix="test-jdl-shrink-") as td:
+            body_path = str(Path(td) / "body.typ")
+            pdf_path = str(Path(td) / "out.pdf")
+            (Path(td) / "main.typ").write_text("", encoding="utf-8")
+            with mock.patch.object(engine, "kueri_posisi", return_value=(pos_mock, "")), \
+                 mock.patch.object(engine, "jalankan", return_value=(0, "", "")), \
+                 mock.patch.object(engine, "pita_kecil", return_value=[]), \
+                 mock.patch.object(engine, "lubang_kolom", return_value=[]), \
+                 mock.patch.object(engine, "ukuran_gambar", return_value=(442.2, 322.0, 322.0, 1717)):
+                kp_res, _ = engine.putuskan_objek(body_dasar, body_path, td, pdf_path, keputusan, peta_objek)
+        self.assertIn("skala", kp_res[2], kp_res)
+        self.assertGreaterEqual(kp_res[2]["skala"], 0.70)
+        self.assertLessEqual(kp_res[2]["skala"], 0.80)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

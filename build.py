@@ -3604,6 +3604,7 @@ def susun_teks(body_dasar, keputusan, hapus=None, akhir_seimbang=False):
         if kp["jenis"] != "pindah_pita" or k == hapus or not kp.get("n_pm"):
             continue
         teks = pindah_pita_atas_tabel(teks, k, kp["mode"], kp["n_pm"], kp.get("teks_baris", ""))
+    teks = re.sub(r"#kolom\[\s*\]\n", "", teks)
     # FIX-URUTAN-TUNDA: urut naik -> objek tunda dengan paragraf pemicu yang sama tersusun sesuai
     # urutan naskah (yang disisipkan belakangan berada sesudah yang lebih dulu)
     for k in sorted(keputusan):
@@ -4077,9 +4078,9 @@ def putuskan_objek(body_dasar, body_path, workdir, pdf, keputusan, peta_objek):
                         # pita teks di atasnya dipindah ke segmen sesudah tabel, atau digeser ke halaman berikut.
                         if pt["letak"] in ("atas", "tengah") and j2 in ("tempat", "geser") and I2:
                             info_pita = cari_pita_atas_tabel(pdf_pita, pos, pt["hal"], k2, teks, y_mulai=y_mulai_pt)
-                            if info_pita and j2 == "tempat":
-                                ubah = (k2, {"jenis": "pindah_pita", "mode": info_pita[0],
-                                             "n_pm": info_pita[1], "teks_baris": info_pita[2]})
+                            if info_pita:
+                                ubah = (k2, dict(keputusan[k2], jenis="pindah_pita", mode=info_pita[0],
+                                                 n_pm=info_pita[1], teks_baris=info_pita[2]))
                                 log.append("Objek {}: pita teks {} baris di atas tabel hlm {} "
                                            "dipindah ke bawah tabel".format(k2, pt["baris"], pt["hal"]))
                                 break
@@ -4297,7 +4298,10 @@ def putuskan_objek(body_dasar, body_path, workdir, pdf, keputusan, peta_objek):
                     g_jdl = sorted(k_prevs + [k])
                     if g_jdl not in seen_grup:
                         seen_grup.append(g_jdl)
-                        grup_kandidat.append((g_jdl, 0.0))
+                        grup_kandidat.append((g_jdl, per_hlm_tetap.get(t_jdl[1], 0.0)))
+                elif per_hlm_tetap.get(t_jdl[1], 0.0) > 0 and [k] not in seen_grup:
+                    seen_grup.append([k])
+                    grup_kandidat.append(([k], per_hlm_tetap[t_jdl[1]]))
         for h_pg, gbrs in sorted(per_hlm_semua_gbr.items()):
             if gbrs and per_hlm_tetap.get(h_pg, 0.0) > 0 and gbrs not in seen_grup:
                 seen_grup.append(gbrs)
@@ -5527,8 +5531,18 @@ def pindah_pita_atas_tabel(teks, k, mode, n_pm, teks_baris=""):
     mode 'putus_par' = pita mulai di awal paragraf (seluruh paragraf dipindah);
     mode 'belah_par' = pita adalah lanjutan paragraf yang dimulai di halaman sebelumnya."""
     p, q = blok_objek(teks, k)
-    if not _tutup_kolom_sebelum(teks, p) or not teks.startswith("#kolom[\n", q):
+    if not _tutup_kolom_sebelum(teks, p):
         return teks
+    m_kol = re.match(r"#kolom(?:-lanjut)?(?:\([^)\n]*\))?\[\n", teks[q:])
+    if m_kol:
+        sisip = q + m_kol.end()
+        tengah = teks[p - 2:sisip]
+        belakang = teks[sisip:]
+        tutup = ""
+    else:
+        tengah = teks[p - 2:q] + "#kolom[\n"
+        belakang = teks[q:]
+        tutup = "]\n"
     seg_open = teks.rfind("#kolom", 0, p - 2)
     seg_body = (teks.find("\n", seg_open) + 1) if seg_open >= 0 else 0
     if mode == "putus_par":
@@ -5542,8 +5556,7 @@ def pindah_pita_atas_tabel(teks, k, mode, n_pm, teks_baris=""):
         mulai_pos = max(seg_body, _mundur_sebelum_judul(teks, seg_body + m.start()))
         potongan = teks[mulai_pos:p - 2].strip()
         sebelum = teks[:mulai_pos].rstrip() + "\n"
-        sisip = q + len("#kolom[\n")
-        return sebelum + teks[p - 2:sisip] + potongan + "\n\n" + teks[sisip:]
+        return sebelum + tengah + potongan + "\n\n" + tutup + belakang
     r = _belah_paragraf(teks, n_pm, teks_baris)
     if not r or r[4] or "#pf({},".format(n_pm) in teks:
         return teks
@@ -5556,17 +5569,14 @@ def pindah_pita_atas_tabel(teks, k, mode, n_pm, teks_baris=""):
     bag1 = bag1.removesuffix("#linebreak()") + "#pe({})#linebreak(justify: true)".format(n_pm)
     bag2 = "#pf({}, 1);".format(n_pm) + bag2.replace("#pe({})".format(n_pm),
                                                      "#pe({}, bagian: 1)".format(n_pm))
-    sisip = q + len("#kolom[\n")
-    tengah = teks[p - 2:sisip]
-    belakang = teks[sisip:]
     depan = teks[:awal] + bag1 + "\n"
     if re.fullmatch(r"\s*#celah\(\)\s*", ekor_raw):
-        if re.match(r"\s*=", belakang):
+        if not tutup and re.match(r"\s*=", belakang):
             belakang = "#celah()\n" + belakang.lstrip("\n")
-        return depan + tengah + "#lanjutan[" + bag2 + "]\n\n" + belakang
+        return depan + tengah + "#lanjutan[" + bag2 + "]\n\n" + tutup + belakang
     ekor = ekor_raw.strip()
     tambahan_ekor = (ekor + "\n\n") if ekor else ""
-    return depan + tengah + "#lanjutan[" + bag2 + "]\n\n" + tambahan_ekor + belakang
+    return depan + tengah + "#lanjutan[" + bag2 + "]\n\n" + tambahan_ekor + tutup + belakang
 
 
 def potong_paragraf(t, n, teks_baris):
@@ -6223,8 +6233,12 @@ def calon_potong_ketat(teks, pdf, pos, u):
 
 def calon_objek_ketat(body, keputusan, pos, u):
     import copy
-    buruk_keras = {x["hal"] for x in u["kolom"] if not kolom_sah(x, u["halaman"])}
-    buruk_keras |= {t["hal"] for t in u["tunggal"]} | {g["hal"] for g in u["grid"]}
+    kol_buruk = (
+        {x["hal"] for x in u["kolom"] if not kolom_sah(x, u["halaman"])}
+        | {t["hal"] for t in u["tunggal"]}
+        | {g["hal"] for g in u["grid"]}
+    )
+    buruk_keras = set(kol_buruk)
     awal_c = HALAMAN_AWAL_CETAK[0] or 1
     for m_str in u.get("masalah", []):
         if "Halaman terakhir" in m_str:
@@ -6276,7 +6290,7 @@ def calon_objek_ketat(body, keputusan, pos, u):
         if not info or (not any(abs(info[1] - h) <= 1 for h in buruk) and k not in tambahan_k):
             continue
         kandidat_objek.append((k, kp, blok, info))
-    min_buruk = min(buruk) if buruk else 0
+    min_buruk = min(kol_buruk) if kol_buruk else (min(buruk) if buruk else 0)
     kandidat_objek.sort(key=lambda item: (0 if item[3][1] == min_buruk else (1 if abs(item[3][1] - min_buruk) <= 1 else (2 if item[3][1] in buruk else 3)), item[0]))
     skala_per_k = {}
     gambar_hal_k = {}
