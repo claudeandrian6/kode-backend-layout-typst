@@ -158,4 +158,18 @@ const baseBlocks = [
   assert.equal(h.getAutoSaveCalls(), 1);
 }
 
-console.log('Metadata modal: 4 JavaScript regression scenarios passed');
+// 5. Editing meta-kata-kunci normalizes keywords to Sentence case preserving acronyms
+{
+  const h = createHarness(baseBlocks);
+  h.ctx.openMetadataModal();
+  h.elements.get('meta-kata-kunci').value = 'primary education; role of AI and IoT in schools; pembelajaran di sekolah dasar';
+  h.ctx.saveMetadataModalToDraft({ preventDefault() {} });
+  assert.deepEqual(Object.keys(h.state.draft.edits), ['m-kata-kunci']);
+  assert.equal(
+    h.state.draft.edits['m-kata-kunci'].text,
+    'Primary education\nRole of AI and IoT in schools\nPembelajaran di sekolah dasar'
+  );
+  assert.equal(h.getAutoSaveCalls(), 1);
+}
+
+console.log('Metadata modal: 5 JavaScript regression scenarios passed');

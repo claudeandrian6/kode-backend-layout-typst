@@ -907,6 +907,8 @@ def _ekstrak_gaya_set_wrapper(s):
     mt = re.search(r"#set\s+text\([^)]*\btracking\s*:\s*(-?[\d.]+)\s*pt", hdr)
     if mt:
         extra["tracking"] = round(clamp(angka(mt.group(1), 0.0), *BATAS_TRACKING), 3)
+    if re.search(r"#set\s+par\([^)]*\bfirst-line-indent\s*:\s*(?:0(?:\.0+)?pt|\([^)]*\bamount\s*:\s*0(?:\.0+)?pt)", hdr):
+        extra["no_indent"] = True
     return s, extra
 
 
@@ -977,6 +979,8 @@ def _urai_baris_teks(baris):
     if res:
         c_clean, has_jlast = _lepas_linebreak_justify(res.get("content", ""))
         res["content"] = _RE_PE_PF.sub("", c_clean).rstrip()
+        if res.get("jenis") == "paragraph" and re.match(r"^#h\(\s*-25(?:\.0+)?pt\s*\)", res.get("content", "")):
+            res["no_indent"] = True
         if has_jlast:
             res["justify_last"] = True
         if tanpa_inden:
@@ -1383,6 +1387,11 @@ def _header_penulis(nama):
     return header_penulis(nama)
 
 
+def _format_kata_kunci(daftar):
+    from build import format_kata_kunci
+    return format_kata_kunci(daftar)
+
+
 def _normal_baris(teks):
     return str(teks or "").replace("\r\n", "\n").replace("\r", "\n")
 
@@ -1417,7 +1426,7 @@ def terapkan_meta(dokumen, meta, kunci_diubah=None):
         elif kunci == "abstrak":
             meta["abstrak"] = teks.strip()
         elif kunci == "kata_kunci":
-            meta["kata_kunci"] = [x.strip() for x in re.split(r"[;\n]", teks) if x.strip()]
+            meta["kata_kunci"] = _format_kata_kunci([x.strip() for x in re.split(r"[;\n]", teks) if x.strip()])
         elif kunci == "afiliasi":
             meta["afiliasi"] = [x.strip() for x in teks.split("\n") if x.strip()]
             if len(meta.get("afiliasi_nomor", []) or []) != len(meta["afiliasi"]):
@@ -1738,7 +1747,7 @@ def blok_dari_parse(parsed, lama=None):
                                 style_lama[fk] = val_b
                         elif fk not in lama_st or abs(angka(val_lama)) <= 0.0005:
                             style_lama[fk] = val_b
-                if b.get("no_indent") and "no_indent" not in lama_st:
+                if b.get("no_indent"):
                     style_lama["no_indent"] = True
                 if b.get("justify_last") and "justify_last" not in lama_st:
                     style_lama["justify_last"] = True
@@ -1905,6 +1914,8 @@ def render_teks(blok, lewatkan_gaya=False):
     st = blok.get("style", {}) or {}
     isi = _RE_PE_PF.sub("", blok.get("content", "")).rstrip()
     isi, _ = _lepas_linebreak_justify(isi)
+    if st.get("no_indent"):
+        isi = re.sub(r"^#h\(\s*-25(?:\.0+)?pt\s*\)\s*", "", isi)
     pf_pm = src.get("pf_pm")
     pf_seg = src.get("pf_seg")
     if pf_pm:
@@ -1921,8 +1932,11 @@ def render_teks(blok, lewatkan_gaya=False):
         hasil = "%s#pf(%s, %s);%s]" % (pfx, pf_pm, pf_seg or 1, isi)
     elif j == "heading":
         hasil = "%s #pm(%s);%s" % ("=" * int(blok.get("level") or 1), src.get("pm"), isi)
-    elif j == "paragraph":
-        hasil = "#pm(%s);%s" % (src.get("pm"), isi)
+    elif j in ("paragraph", "lanjutan_para"):
+        if st.get("no_indent"):
+            hasil = "#lanjutan[#pm(%s);%s]" % (src.get("pm"), isi)
+        else:
+            hasil = "#pm(%s);%s" % (src.get("pm"), isi)
     else:
         hasil = "%s#pm(%s);%s]" % (src.get("prefix", ""), src.get("pm"), isi)
     if not lewatkan_gaya:
@@ -3458,9 +3472,10 @@ def _simpan_peta_tata_letak(workdir, pos, halaman=None, pdf_path=None):
         berikut_teks = {teks_berurut[i]["id"]: (teks_berurut[i + 1] if i + 1 < len(teks_berurut) else None)
                         for i in range(len(teks_berurut))}
 
-        def _y_awal_blok(y_raw, hal_b, x_b, ve_b, jenis_b, form_b, is_pf):
+        def _y_awal_blok(y_raw, hal_b, x_b, ve_b, jenis_b, form_b, is_pf, no_indent_b=False):
             is_in_par = (
                 bool(is_pf)
+                or bool(no_indent_b)
                 or jenis_b in ("reference", "quote")
                 or form_b in ("lanjutan_pf", "lanjutan_para", "lanjutan_ref")
             )
@@ -3552,7 +3567,7 @@ def _simpan_peta_tata_letak(workdir, pos, halaman=None, pdf_path=None):
                     ve_teks = a
                     akhir = (a[1], a[2], a[3] + 2.2)
 
-            y_top = _y_awal_blok(y, hal, x, ve_teks, jenis, src.get("form"), pf_pm)
+            y_top = _y_awal_blok(y, hal, x, ve_teks, jenis, src.get("form"), pf_pm, bool(st_teks.get("no_indent")))
 
             if is_frozen:
                 tag_id = pf_pm or pm
@@ -3563,7 +3578,7 @@ def _simpan_peta_tata_letak(workdir, pos, halaman=None, pdf_path=None):
                         a_pos = f_awal_map[seg_idx]
                         e_pos = f_akhir_map.get(seg_idx)
                         _, h_s, x_s, y_s = a_pos
-                        y_s = _y_awal_blok(y_s, h_s, x_s, e_pos, jenis, src.get("form"), pf_pm)
+                        y_s = _y_awal_blok(y_s, h_s, x_s, e_pos, jenis, src.get("form"), pf_pm, bool(st_teks.get("no_indent")))
                         k_s = 1 if (x_s - fx) < 296 else 2
                         x_s_box = round((X_KIRI if k_s == 1 else X_KANAN) + fx, 3)
                         same_spot = (e_pos is not None and e_pos[1] == h_s
@@ -3606,7 +3621,7 @@ def _simpan_peta_tata_letak(workdir, pos, halaman=None, pdf_path=None):
                     v2 = (frag_awal_by_idx.get(nx_src["pf_pm"], {}).get(nx_src.get("pf_seg") or 1)
                           if nx_src.get("pf_pm") else pos.get("pm-{}".format(nx_src.get("pm"))))
                     if v2:
-                        v2_y = _y_awal_blok(v2[3], v2[1], v2[2], None, nx.get("jenis"), nx_src.get("form"), nx_src.get("pf_pm"))
+                        v2_y = _y_awal_blok(v2[3], v2[1], v2[2], None, nx.get("jenis"), nx_src.get("form"), nx_src.get("pf_pm"), bool((nx.get("style") or {}).get("no_indent")))
                         akhir = (v2[1], v2[2], v2_y)
             seg = _segmen_peta((hal, x, y_top), akhir, False, LEBAR_KOLOM, atas_hal, bawah_hal, rintangan_kol)
             if len(seg) >= 2 and os.path.isfile(pdf_path_map):
@@ -4367,6 +4382,7 @@ def _isi_inti_render_blok(blk):
     mg = re.match(r"^(#gaya-teks\([^)]*\)\[)", teks_render)
     if mg and teks_render.endswith("]"):
         teks_render = teks_render[mg.end():-1].strip()
+    teks_render, _ = _ekstrak_gaya_set_wrapper(teks_render)
     _, teks_render = _buka_bungkus_potongan_kol(teks_render)
     teks_render = _buang_penanda_akhir(teks_render).strip()
     teks_render, _ = _lepas_linebreak_justify(teks_render)
@@ -5209,6 +5225,20 @@ def _terapkan_edit_memori(blok, data):
         if "freeze_y" in data and (not has_style or "freeze_y" not in data["style"]):
             gabung["freeze_y"] = data["freeze_y"]
         blok["style"] = normal_gaya(jenis, gabung)
+        if jenis == "paragraph" and has_style and "no_indent" in data["style"]:
+            if not blok["style"].get("no_indent"):
+                cleaned_content = re.sub(r"^#h\(\s*-25(?:\.0+)?pt\s*\)\s*", "", blok.get("content") or "")
+                if cleaned_content != (blok.get("content") or ""):
+                    blok["content"] = cleaned_content
+                    blok["text"] = teks_ui_dari_typst(cleaned_content)
+            src_b = blok.get("src") or {}
+            if not src_b.get("pf_pm"):
+                if blok["style"].get("no_indent"):
+                    src_b["form"] = "lanjutan_para"
+                    src_b["prefix"] = "#lanjutan["
+                else:
+                    src_b["form"] = "paragraph"
+                    src_b["prefix"] = ""
         if jenis in ("figure", "table"):
             blok["text"] = blok["style"].get("caption", blok.get("text", ""))
     if "caption" in data and data["caption"] is not None and jenis in ("figure", "table"):

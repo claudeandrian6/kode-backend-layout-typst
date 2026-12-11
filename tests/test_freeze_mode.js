@@ -162,12 +162,12 @@ function createHarness() {
     'panel-properti', 'panel-tab-artikel', 'panel-tab-objek', 'pesan-masuk',
     'pindah-target', 'prop-break-before', 'prop-hal', 'prop-id', 'prop-info',
     'prop-jenis', 'prop-kaki-naik', 'prop-kaki-val', 'prop-kepala-turun',
-    'prop-kepala-val', 'prop-keputusan', 'prop-move-pos', 'prop-nomor',
+    'prop-kepala-val', 'prop-keputusan', 'prop-move-pos', 'prop-no-indent', 'prop-nomor',
     'prop-penuh', 'prop-skala', 'prop-skala-val', 'prop-spasi-atas',
     'prop-spasi-bawah', 'prop-target-id', 'prop-teks', 'prop-teks-grup',
     'prop-tracking', 'prop-tracking-val', 'qa-masalah-box', 'qa-status',
     'server-loading-overlay', 'status-draft', 'tab-btn-artikel',
-    'tab-btn-objek', 'toast-container', 'viewport-utama', 'zoom', 'zoom-val'
+    'tab-btn-objek', 'toast-container', 'viewport-utama', 'wrap-prop-no-indent', 'zoom', 'zoom-val'
   ];
   ids.forEach(id => {
     if (!elementsById.has(id)) rootDoc.appendChild(makeEl('div', id));
@@ -1087,7 +1087,80 @@ function findBoxes(h, bid) {
     assert(S.draft.edits['p-055-flush']?.style?.leading > 0, 'Lowering kaki_naik[1]=-1 must allow +11pt stretch on flush 275pt block');
   }
 
-  console.log('Freeze & Preview mode: 18 JavaScript regression scenarios passed');
+  // 19. Paragraph no_indent toggle: inspector visibility, Freeze/Cut Mode persistence, and localStorage sync
+  {
+    const h = createHarness();
+    const S = loadSampleWorkspace(h);
+    const wrapNoIndent = h.elementsById.get('wrap-prop-no-indent');
+    const propNoIndent = h.elementsById.get('prop-no-indent');
+
+    // Selecting normal paragraph p-001 shows checkbox unchecked
+    h.ctx.selectBlockById('p-001');
+    assert.strictEqual(wrapNoIndent.hidden, false, '#wrap-prop-no-indent must be visible for paragraph');
+    assert.strictEqual(propNoIndent.checked, false, '#prop-no-indent must start unchecked for normal paragraph');
+
+    // Toggle #prop-no-indent to true -> edits + localStorage updated without altering freeze geometry keys
+    propNoIndent.checked = true;
+    propNoIndent.dispatch('change');
+    const st1 = S.draft.edits['p-001']?.style;
+    assert.strictEqual(st1?.no_indent, true, 'Toggling #prop-no-indent must record no_indent=true in draft.edits');
+    assert.strictEqual(st1.frozen, undefined, 'Toggling no_indent must not add frozen');
+    assert.strictEqual(st1.freeze_x, undefined, 'Toggling no_indent must not add freeze_x');
+    assert.strictEqual(st1.freeze_y, undefined, 'Toggling no_indent must not add freeze_y');
+    assert.strictEqual(st1.freeze_slot_h, undefined, 'Toggling no_indent must not add freeze_slot_h');
+    const rawSaved1 = h.ctx.localStorage.getItem('imrecs_draft_' + S.articleId);
+    assert(rawSaved1, 'Draft must be persisted in localStorage after toggling no_indent');
+    assert.strictEqual(JSON.parse(rawSaved1).edits['p-001'].style.no_indent, true);
+
+    // Cut Mode in Freeze on p-055 producing p-055a, plus heading & reference visibility checks
+    h.ctx.applyWorkspaceState({
+      versi: 'v1',
+      halaman: 1,
+      halaman_awal: 1,
+      blocks: [
+        { id: 'h-001', jenis: 'heading', judul: 'Heading 1', text: 'Introduction', style: {} },
+        { id: 'p-055', jenis: 'paragraph', judul: 'P055', text: 'First cut half words. Second cut half words continue here cleanly.', style: { freeze_x: 0, freeze_y: 0 } },
+        { id: 'ref-001', jenis: 'reference', judul: 'Ref 1', text: 'Author, A. (2025). Title.', style: {} }
+      ],
+      layout_map: {
+        halaman: 1,
+        halaman_awal: 1,
+        blocks: [
+          { id: 'h-001', type: 'heading', label: 'Heading 1', page: 1, column: 1, span: 'column', x: 76.54, y: 120.0, width: 213.6, height: 22.0 },
+          { id: 'p-055', type: 'paragraph', label: 'P055', page: 1, column: 1, span: 'column', x: 76.54, y: 150.0, width: 213.6, height: 66.0 },
+          { id: 'ref-001', type: 'reference', label: 'Ref 1', page: 1, column: 2, span: 'column', x: 305.14, y: 120.0, width: 213.6, height: 33.0 }
+        ]
+      }
+    }, false);
+
+    h.elementsById.get('btn-freeze-layout').dispatch('click');
+    h.ctx.executeVisualSplit('p-055', 0.5, false, {
+      boxEl: findBox(h, 'p-055'),
+      cutTarget: { snappedYPt: 183.0, totalLines: 6 }
+    });
+    await h.flushAsync();
+    assert.strictEqual(S.draft.splits[0].new_id, 'p-055a', 'Cut Mode on p-055 must produce p-055a');
+
+    // Selecting p-055a shows checked=true, toggling to false persists in Draft Lokal & localStorage
+    h.ctx.selectBlockById('p-055a');
+    assert.strictEqual(wrapNoIndent.hidden, false);
+    assert.strictEqual(propNoIndent.checked, true, 'Split continuation p-055a must start with #prop-no-indent checked=true');
+
+    propNoIndent.checked = false;
+    propNoIndent.dispatch('change');
+    assert.strictEqual(S.draft.edits['p-055a']?.style?.no_indent, false, 'Unchecking p-055a must record no_indent=false in draft.edits');
+    const rawSaved2 = h.ctx.localStorage.getItem('imrecs_draft_' + S.articleId);
+    assert(rawSaved2);
+    assert.strictEqual(JSON.parse(rawSaved2).edits['p-055a'].style.no_indent, false);
+
+    // Selecting heading or reference hides #wrap-prop-no-indent
+    h.ctx.selectBlockById('h-001');
+    assert.strictEqual(wrapNoIndent.hidden, true, '#wrap-prop-no-indent must be hidden for heading');
+    h.ctx.selectBlockById('ref-001');
+    assert.strictEqual(wrapNoIndent.hidden, true, '#wrap-prop-no-indent must be hidden for reference');
+  }
+
+  console.log('Freeze & Preview mode: 19 JavaScript regression scenarios passed');
 })().catch(err => {
   console.error(err);
   process.exit(1);

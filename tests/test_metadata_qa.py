@@ -331,6 +331,92 @@ class MetadataAbstractAndSyncTest(unittest.TestCase):
         meta, _ = build.urai_depan(blocks)
         self.assertEqual(meta["abstrak"], "First line.\nSecond line.")
 
+    def test_sentence_case_kata_kunci_rules(self):
+        # Sentence case: hanya awal kata pertama kapital (kecuali akronim/mixed-case)
+        self.assertEqual(
+            build.sentence_case_kata_kunci("role of artificial intelligence in higher education"),
+            "Role of artificial intelligence in higher education",
+        )
+        self.assertEqual(
+            build.sentence_case_kata_kunci("Primary Education"),
+            "Primary education",
+        )
+        self.assertEqual(
+            build.sentence_case_kata_kunci("pembelajaran pada sekolah dasar dan menengah"),
+            "Pembelajaran pada sekolah dasar dan menengah",
+        )
+        self.assertEqual(
+            build.sentence_case_kata_kunci("the role of STEM: an empirical study of"),
+            "The role of STEM: an empirical study of",
+        )
+        self.assertEqual(
+            build.sentence_case_kata_kunci("project-based learning"),
+            "Project-based learning",
+        )
+        self.assertEqual(
+            build.sentence_case_kata_kunci("state-of-the-art (AI)"),
+            "State-of-the-art (AI)",
+        )
+        self.assertEqual(
+            build.sentence_case_kata_kunci("teaching/learning strategies"),
+            "Teaching/learning strategies",
+        )
+        self.assertEqual(
+            build.sentence_case_kata_kunci("role of AI and IoT in SDGs"),
+            "Role of AI and IoT in SDGs",
+        )
+        # Pelestarian akronim dan mixed-case
+        for token in ("AI", "STEM", "PLS-SEM", "SDGs", "IoT", "GenAI", "pH", "(AI)"):
+            self.assertEqual(build.sentence_case_kata_kunci(token), token)
+        self.assertEqual(
+            build.format_kata_kunci([
+                "role of AI in higher education",
+                "",
+                "pembelajaran di sekolah dasar",
+                "Project-Based Learning",
+            ]),
+            [
+                "Role of AI in higher education",
+                "Pembelajaran di sekolah dasar",
+                "Project-based learning",
+            ],
+        )
+
+    def test_saving_lowercase_keywords_normalizes_and_typst_renders_sentence_case(self):
+        with tempfile.TemporaryDirectory(dir=BASE, prefix="test-meta-kw-") as td:
+            meta = self._sample_meta()
+            folder, _ = self._setup_workspace(td, meta)
+
+            res = editor.aksi_save(str(folder), {
+                "edits": [{
+                    "block_id": "m-kata-kunci",
+                    "text": "deep learning in education; pembelajaran di abad 21; state-of-the-art (AI)",
+                }]
+            })
+            self.assertTrue(res["ok"], res)
+            saved_meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                saved_meta["kata_kunci"],
+                ["Deep learning in education", "Pembelajaran di abad 21", "State-of-the-art (AI)"],
+            )
+
+            # Uji kompilasi langsung Typst pada meta.json yang belum ternormalisasi
+            raw_meta = self._sample_meta()
+            raw_meta["kata_kunci"] = ["role of AI in schools", "pembelajaran pada anak", "Project-Based Learning"]
+            (folder / "meta.json").write_text(json.dumps(raw_meta, ensure_ascii=False), encoding="utf-8")
+            pdf_path = folder / "out_kw.pdf"
+            subprocess.run(
+                ["/usr/local/bin/typst", "compile", "--root", str(BASE),
+                 "--font-path", str(BASE / "fonts"), str(folder / "main.typ"), str(pdf_path)],
+                check=True,
+                capture_output=True,
+            )
+            with fitz.open(str(pdf_path)) as doc:
+                page1_text = " ".join(doc[0].get_text("text").split())
+            self.assertIn("Role of AI in schools;", page1_text)
+            self.assertIn("Pembelajaran pada anak;", page1_text)
+            self.assertIn("Project-based learning", page1_text)
+
 
 if __name__=="__main__":
     unittest.main(verbosity=2)

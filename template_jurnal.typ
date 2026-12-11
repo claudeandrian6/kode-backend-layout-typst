@@ -185,6 +185,64 @@
   block(width: 100%, height: 1pt, fill: warna-teks)
 }
 
+#let _kapital-sub-kw(sub, wajib) = {
+  if sub == "" { return "" }
+  let m = sub.match(regex("^([(\\[\"'‘“]*)(.*?)([)\\],.;:\"'”’!?]*)$"))
+  let awal = if m != none { m.captures.at(0) } else { "" }
+  let inti = if m != none { m.captures.at(1) } else { sub }
+  let akhir = if m != none { m.captures.at(2) } else { "" }
+  if inti == "" { return sub }
+  let huruf = inti.clusters().filter(c => c.match(regex("\\p{L}")) != none)
+  if huruf.len() == 0 { return sub }
+  let gabung-huruf = huruf.join()
+  if huruf.len() >= 2 and gabung-huruf == upper(gabung-huruf) {
+    return awal + inti + akhir
+  }
+  let cl = inti.clusters()
+  let tail = if cl.len() > 1 { cl.slice(1).join() } else { "" }
+  if tail != "" and tail != lower(tail) {
+    return awal + inti + akhir
+  }
+  if wajib {
+    awal + upper(cl.first()) + lower(tail) + akhir
+  } else {
+    awal + lower(inti) + akhir
+  }
+}
+
+#let _kapital-kata-kunci(teks) = {
+  let t = str(teks).trim().replace(regex("\\s+"), " ")
+  if t == "" { return "" }
+  let kata = t.split(" ").filter(w => w != "")
+  let hasil = ()
+  for (i, token) in kata.enumerate() {
+    let parts = ()
+    let cur = ""
+    for ch in token.clusters() {
+      if ch in ("-", "–", "/") {
+        if cur != "" { parts.push(cur); cur = "" }
+        parts.push(ch)
+      } else {
+        cur += ch
+      }
+    }
+    if cur != "" { parts.push(cur) }
+    let out = ""
+    let cur-sub = 0
+    for p in parts {
+      if p in ("-", "–", "/") {
+        out += p
+      } else {
+        let wajib-sub = (i == 0 and cur-sub == 0)
+        out += _kapital-sub-kw(p, wajib-sub)
+        cur-sub += 1
+      }
+    }
+    hasil.push(out)
+  }
+  hasil.join(" ")
+}
+
 #let kolom-info(meta) = {
   set par(justify: false, leading: 3pt, first-line-indent: 0pt)
   let baris(isi, ukuran: 9pt, gaya: "normal", tebal: "regular", warna: warna-teks) = block(
@@ -204,7 +262,7 @@
   let kw = meta.kata_kunci
   for (i, k) in kw.enumerate() {
     jarak(12pt, 9pt, 9pt)
-    baris(k + if i < kw.len() - 1 {";"} else {""})
+    baris(_kapital-kata-kunci(k) + if i < kw.len() - 1 {";"} else {""})
   }
   _tanda-meta("blk-akhir-m-kata-kunci", nilai: "akhir")
   if meta.at("email", default: "") != "" {
@@ -396,10 +454,14 @@
 #let beku(dx, dy, isi, boleh-pecah: false, tanpa-inden: false,
   freeze-w: auto, slot-h: auto, freeze-leading: auto, freeze-tracking: auto) = {
   let konten = if tanpa-inden {
-    _tanpa-injeksi({
-      set par(first-line-indent: 0pt)
-      isi
-    })
+    if _punya-elemen-blok(isi) {
+      {
+        set par(first-line-indent: (amount: 0pt, all: false))
+        _tanpa-injeksi(isi)
+      }
+    } else {
+      par(first-line-indent: (amount: 0pt, all: false), _tanpa-injeksi(isi))
+    }
   } else {
     isi
   }
@@ -410,10 +472,7 @@
     let ekstrak = _ekstrak-v-tepi(isi)
     let blok-mode = _punya-elemen-blok(isi)
     let konten-inti = if tanpa-inden {
-      _tanpa-injeksi({
-        set par(first-line-indent: 0pt)
-        ekstrak.inti
-      })
+      ekstrak.inti
     } else if not blok-mode {
       // Pertahankan first-line-indent paragraf meski dibungkus block(...)
       [#h(0pt)#parbreak()#ekstrak.inti]
@@ -423,6 +482,7 @@
     let body-beku = if slot-h != auto {
       let w-box = if freeze-w != auto { freeze-w } else { 100% }
       let inner = _tanpa-injeksi(konten-inti)
+      let inner = if tanpa-inden { { set par(first-line-indent: (amount: 0pt, all: false)); inner } } else { inner }
       let inner = if freeze-tracking != auto { { set text(tracking: freeze-tracking); inner } } else { inner }
       let inner = if freeze-leading != auto { { set par(leading: freeze-leading); inner } } else { inner }
       let kontainer = block(width: w-box, above: 0pt, below: 0pt, inner)
@@ -432,6 +492,7 @@
       layout(uk => context {
         let w-box = if freeze-w != auto { freeze-w } else { uk.width }
         let inner = _tanpa-injeksi(konten-inti)
+        let inner = if tanpa-inden { { set par(first-line-indent: (amount: 0pt, all: false)); inner } } else { inner }
         let inner = if freeze-tracking != auto { { set text(tracking: freeze-tracking); inner } } else { inner }
         let inner = if freeze-leading != auto { { set par(leading: freeze-leading); inner } } else { inner }
         let kontainer = block(width: w-box, above: 0pt, below: 0pt, inner)

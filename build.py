@@ -1079,6 +1079,53 @@ def sentence_case(text):
     return "".join(keluar)
 
 
+def _kapital_sub_kata_kunci(sub, wajib_kapital):
+    if not sub:
+        return ""
+    m = re.match(r"^([(\[\"'‘“]*)(.*?)([)\],.;:\"'”’!?]*)$", sub)
+    awal, inti, akhir = m.groups() if m else ("", sub, "")
+    if not inti:
+        return sub
+    huruf = [c for c in inti if c.isalpha()]
+    if not huruf:
+        return sub
+    if len(huruf) >= 2 and all(c.isupper() for c in huruf):
+        return awal + inti + akhir
+    if any(c.isupper() for c in inti[1:]):
+        return awal + inti + akhir
+    if wajib_kapital:
+        return awal + inti[:1].upper() + inti[1:].lower() + akhir
+    return awal + inti.lower() + akhir
+
+
+def sentence_case_kata_kunci(teks):
+    t = re.sub(r"\s+", " ", str(teks or "").strip())
+    if not t:
+        return ""
+    kata = t.split(" ")
+    hasil = []
+    for i, token in enumerate(kata):
+        parts = re.split(r"([\-–/])", token)
+        sub_indices = [idx for idx in range(0, len(parts), 2) if parts[idx]]
+        pos_sub = {idx: s_i for s_i, idx in enumerate(sub_indices)}
+        out_parts = []
+        for idx, p in enumerate(parts):
+            if idx % 2 == 1:
+                out_parts.append(p)
+            elif not p:
+                out_parts.append(p)
+            else:
+                s_i = pos_sub[idx]
+                wajib_sub = (i == 0 and s_i == 0)
+                out_parts.append(_kapital_sub_kata_kunci(p, wajib_sub))
+        hasil.append("".join(out_parts))
+    return " ".join(hasil)
+
+
+def format_kata_kunci(daftar):
+    return [sentence_case_kata_kunci(x) for x in (daftar or []) if str(x or "").strip()]
+
+
 def apa_penulis(nama_list):
     hasil = []
     for n in nama_list:
@@ -8460,6 +8507,7 @@ def main():
     judul_kata = meta["judul"].split()
     meta.update({
         "judul_kalimat": sentence_case(meta["judul"]),
+        "kata_kunci": format_kata_kunci(meta.get("kata_kunci", [])),
         "sitasi_penulis": apa_penulis(nama_penulis),
         "header_ganjil": header_penulis(nama_penulis) + ", " + " ".join(judul_kata[:7])
                          + ("..." if len(judul_kata) > 7 else ""),

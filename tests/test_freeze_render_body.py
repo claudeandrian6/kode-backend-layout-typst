@@ -974,6 +974,222 @@ class FreezeRenderBodyTest(unittest.TestCase):
             )
             self.assertLessEqual(max_y2, 771.8)
 
+    def test_no_indent_roundtrip_flow_freeze_and_h25pt_safety(self):
+        # 1) Flow paragraph with no_indent=True -> emits #lanjutan[#pm(1);...] and roundtrips cleanly
+        body = '#import "/template_jurnal.typ": *\n\n#kolom[\n#pm(1);First paragraph in flow mode.#pe(1)\n]\n'
+        dok = self._parse_dok(body)
+        blk = next(b for b in dok["blocks"] if b["src"].get("pm") == 1)
+        editor_blok._terapkan_edit_memori(blk, {"style": {"no_indent": True}})
+        rendered = editor_blok.render_body(body, dok)
+        self.assertIn("#lanjutan[#pm(1);First paragraph in flow mode.", rendered)
+
+        dok_rt = self._parse_dok(rendered)
+        blk_rt = next(b for b in dok_rt["blocks"] if b["src"].get("pm") == 1)
+        self.assertTrue(blk_rt["style"]["no_indent"])
+
+        # 2) Toggle back no_indent=False -> emits #pm(1);... without #lanjutan[
+        editor_blok._terapkan_edit_memori(blk_rt, {"style": {"no_indent": False}})
+        rendered_back = editor_blok.render_body(rendered, dok_rt)
+        self.assertIn("#pm(1);First paragraph in flow mode.", rendered_back)
+        self.assertNotIn("#lanjutan[", rendered_back)
+
+        # 3) Freeze mode roundtrip with no_indent=True -> emits tanpa-inden: true
+        editor_blok._terapkan_edit_memori(
+            blk_rt,
+            {"style": {"no_indent": True, "frozen": True, "freeze_x": 0.0, "freeze_y": 0.0}},
+        )
+        rendered_freeze = editor_blok.render_body(rendered_back, dok_rt)
+        self.assertIn("#beku(0pt, 0pt, tanpa-inden: true)[#lanjutan[#pm(1);", rendered_freeze)
+        dok_frz = self._parse_dok(rendered_freeze)
+        blk_frz = next(b for b in dok_frz["blocks"] if b["src"].get("pm") == 1)
+        self.assertTrue(blk_frz["style"]["no_indent"])
+
+        # 4) Legacy #h(-25pt) safety: parse detects no_indent=True, render_teks strips #h(-25pt),
+        #    and toggling no_indent=False also cleans #h(-25pt) from content
+        body_h25 = '#import "/template_jurnal.typ": *\n\n#kolom[\n#pm(2);#h(-25pt)Leading hypothesis text.#pe(2)\n]\n'
+        dok_h = self._parse_dok(body_h25)
+        blk_h = next(b for b in dok_h["blocks"] if b["src"].get("pm") == 2)
+        self.assertTrue(blk_h["style"]["no_indent"])
+        rendered_h = editor_blok.render_teks(blk_h)
+        self.assertIn("#lanjutan[#pm(2);Leading hypothesis text.", rendered_h)
+        self.assertNotIn("#h(-25pt)", rendered_h)
+
+        editor_blok._terapkan_edit_memori(blk_h, {"style": {"no_indent": False}})
+        self.assertFalse(blk_h["style"]["no_indent"])
+        self.assertNotIn("#h(-25pt)", blk_h["content"])
+        self.assertEqual(blk_h["content"], "Leading hypothesis text.")
+        rendered_h_off = editor_blok.render_teks(blk_h)
+        self.assertIn("#pm(2);Leading hypothesis text.", rendered_h_off)
+        self.assertNotIn("#lanjutan[", rendered_h_off)
+        self.assertNotIn("#h(-25pt)", rendered_h_off)
+
+    def test_typst_no_indent_renders_flush_left_in_flow_freeze_and_cut_mode(self):
+        try:
+            import pymupdf as fitz
+        except ImportError:
+            import fitz
+
+        kerja_dir = BASE / "kerja"
+        kerja_dir.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=kerja_dir) as td:
+            td_p = Path(td)
+            rel_td = os.path.relpath(td_p, BASE).replace("\\", "/")
+            (td_p / "meta.json").write_text(json.dumps({
+                "judul": "No Indent Flush Left QA",
+                "judul_kalimat": "No indent flush left qa",
+                "penulis": [{"nama": "Author One", "afiliasi": "1", "korespondensi": True}],
+                "afiliasi": ["Inst"],
+                "afiliasi_nomor": ["1"],
+                "email": "a@example.com",
+                "riwayat": {"diterima": "1", "disetujui": "2", "terbit": "3"},
+                "abstrak": "Short abstract.",
+                "kata_kunci": ["a", "b"],
+                "sitasi_penulis": "Author, A.",
+                "header_ganjil": "Author",
+                "terbitan": {"volume": 6, "nomor": 2, "edisi": "December", "tahun": 2026, "halaman_awal": 1},
+                "_halaman_akhir": 3,
+            }), encoding="utf-8")
+
+            main_typ = td_p / "main.typ"
+            pdf_out = td_p / "hasil.pdf"
+            main_typ.write_text(
+                '#import "/template_jurnal.typ": *\n'
+                '#let cfg = json("/jurnal/bsscd/config.json")\n'
+                f'#let meta = json("/{rel_td}/meta.json")\n'
+                '#show: artikel.with(cfg, meta)\n'
+                '#include "body.typ"\n',
+                encoding="utf-8",
+            )
+
+            def _word_pos(pdf_path, marker):
+                with fitz.open(str(pdf_path)) as doc:
+                    for page in doc:
+                        for b in page.get_text("dict").get("blocks", []):
+                            for ln in b.get("lines", []):
+                                for sp in ln.get("spans", []):
+                                    txt = sp.get("text", "")
+                                    if txt.startswith(marker):
+                                        return float(sp["bbox"][0]), float(sp["origin"][1])
+                self.fail(f"Marker {marker!r} not found in {pdf_path}")
+
+            def _word_x0(pdf_path, marker):
+                return _word_pos(pdf_path, marker)[0]
+
+            # 1, 2, 3: Direct Typst render of normal, Flow no_indent, Freeze no_indent, and Freeze+stretch no_indent
+            body_direct = (
+                '#import "/template_jurnal.typ": *\n\n'
+                '#kolom-lanjut[\n'
+                '#pm(1);NormalStart paragraph with standard first line indentation in column one.#pe(1)\n\n'
+                '#lanjutan[#pm(2);FlowNoIndentStart paragraph rendered flush left in flow mode.#pe(2)]\n\n'
+                '#beku(0pt, 0pt, tanpa-inden: true)[#lanjutan[#pm(3);FreezeNoIndentStart paragraph rendered flush left in freeze mode.#pe(3)]]\n\n'
+                '#beku(0pt, 0pt, tanpa-inden: true, slot-h: 22pt, freeze-leading: 1.0pt)[#lanjutan[#pm(4);FreezeStretchStart paragraph rendered flush left even with slot-h and freeze-leading.#pe(4)]]\n'
+                ']\n'
+            )
+            (td_p / "body.typ").write_text(body_direct, encoding="utf-8")
+            subprocess.run(
+                [build.TYPST, "compile", "--root", str(BASE),
+                 "--font-path", str(BASE / "fonts"), str(main_typ), str(pdf_out)],
+                check=True, capture_output=True,
+            )
+            self.assertGreater(_word_x0(pdf_out, "NormalStart"), 98.0)
+            self.assertLess(abs(_word_x0(pdf_out, "FlowNoIndentStart") - 76.535), 1.5)
+            self.assertLess(abs(_word_x0(pdf_out, "FreezeNoIndentStart") - 76.535), 1.5)
+            self.assertLess(abs(_word_x0(pdf_out, "FreezeStretchStart") - 76.535), 1.5)
+
+            # 4a: Cut Mode via aksi_save (colbreak=False, splits + edits no_indent=True on p-001a)
+            body_cut = (
+                '#import "/template_jurnal.typ": *\n\n'
+                '#kolom-lanjut[\n'
+                '#pm(1);CutHeadStart alpha beta gamma delta epsilon zeta. CutTailStart eta theta iota kappa lambda mu nu.#pe(1)\n'
+                ']\n'
+            )
+            (td_p / "body.typ").write_text(body_cut, encoding="utf-8")
+            dok_cut, _, _ = editor_blok.migrasi(str(td_p))
+            editor_blok.tulis_json(str(td_p / editor_blok.NAMA_DOKUMEN), dok_cut)
+            res_cut = editor_blok.aksi_save(str(td_p), {
+                "splits": [{
+                    "block_id": "p-001",
+                    "split_ratio": 0.5,
+                    "colbreak": False,
+                    "frozen": True,
+                    "freeze_x": 0.0,
+                    "freeze_y": 0.0,
+                }],
+                "edits": [{
+                    "block_id": "p-001a",
+                    "style": {"no_indent": True},
+                }],
+            })
+            self.assertTrue(res_cut.get("ok"), res_cut)
+            dok_after_cut = editor_blok.muat_dokumen(str(td_p), tulis=False)
+            p1a = next(b for b in dok_after_cut["blocks"] if b["id"] == "p-001a")
+            tail_marker = (p1a["text"].strip().split()[0])
+            x0_cut_noindent, base_y_cut = _word_pos(pdf_out, tail_marker)
+            self.assertLess(abs(x0_cut_noindent - 76.535), 1.5)
+
+            lmap_cut = json.loads((td_p / "layout_map.json").read_text(encoding="utf-8"))
+            seg_p1 = next(s for s in lmap_cut["blocks"] if s["id"] == "p-001")
+            seg_p1a = next(s for s in lmap_cut["blocks"] if s["id"] == "p-001a")
+            # layout_map y for no_indent p-001a must match top of line (baseline - 8.8pt), not +8.8pt baseline
+            self.assertLess(abs(seg_p1a["y"] - (base_y_cut - 8.8)), 1.5, (seg_p1a, base_y_cut))
+            rel_rem = ((seg_p1a["y"] - seg_p1["y"]) % 11.0 + 5.5) % 11.0 - 5.5
+            self.assertLess(abs(rel_rem), 1.5, (seg_p1, seg_p1a))
+
+            # Toggle p-001a no_indent=False via aksi_save -> x0 returns > 98.0
+            res_restore = editor_blok.aksi_save(str(td_p), {
+                "edits": [{
+                    "block_id": "p-001a",
+                    "style": {"no_indent": False},
+                }],
+            })
+            self.assertTrue(res_restore.get("ok"), res_restore)
+            self.assertGreater(_word_x0(pdf_out, tail_marker), 98.0)
+
+            # 4b: Cut Mode with colbreak=True (from col 2 to next page col 1) + edits no_indent=True on p-001a
+            body_cb = (
+                '#import "/template_jurnal.typ": *\n\n'
+                '#kolom-lanjut[\n'
+                '#colbreak()\n'
+                '#pm(1);ColTwoHead alpha beta gamma delta epsilon. ColTwoTail zeta eta theta iota kappa lambda.#pe(1)\n'
+                ']\n'
+            )
+            (td_p / "body.typ").write_text(body_cb, encoding="utf-8")
+            dok_cb, _, _ = editor_blok.migrasi(str(td_p))
+            editor_blok.tulis_json(str(td_p / editor_blok.NAMA_DOKUMEN), dok_cb)
+            res_cb = editor_blok.aksi_save(str(td_p), {
+                "splits": [{
+                    "block_id": "p-001",
+                    "split_ratio": 0.5,
+                    "colbreak": True,
+                    "frozen": True,
+                    "freeze_x": 0.0,
+                    "freeze_y": 0.0,
+                }],
+                "edits": [{
+                    "block_id": "p-001a",
+                    "style": {"no_indent": True},
+                }],
+            })
+            self.assertTrue(res_cb.get("ok"), res_cb)
+            dok_cb_after = editor_blok.muat_dokumen(str(td_p), tulis=False)
+            p1a_cb = next(b for b in dok_cb_after["blocks"] if b["id"] == "p-001a")
+            cb_marker = p1a_cb["text"].strip().split()[0]
+            self.assertLess(abs(_word_x0(pdf_out, cb_marker) - 76.535), 1.5)
+
+            lmap_cb = json.loads((td_p / "layout_map.json").read_text(encoding="utf-8"))
+            seg_cb = next(s for s in lmap_cb["blocks"] if s["id"] == "p-001a")
+            grid_rem_cb = ((seg_cb["y"] - 102.4) % 11.0 + 5.5) % 11.0 - 5.5
+            self.assertLess(abs(grid_rem_cb), 1.5, seg_cb)
+
+            res_cb_restore = editor_blok.aksi_save(str(td_p), {
+                "edits": [{
+                    "block_id": "p-001a",
+                    "style": {"no_indent": False},
+                }],
+            })
+            self.assertTrue(res_cb_restore.get("ok"), res_cb_restore)
+            self.assertGreater(_word_x0(pdf_out, cb_marker), 98.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
