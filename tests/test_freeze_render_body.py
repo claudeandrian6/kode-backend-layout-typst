@@ -436,6 +436,258 @@ class FreezeRenderBodyTest(unittest.TestCase):
             )
             self.assertEqual(build.baris_luar_grid(str(pdf_out), pos_str, stretched_body), [])
 
+    def test_render_body_preserves_and_stretches_lanjutan_pf_post_table(self):
+        body = (
+            '#import "/template_jurnal.typ": *\n\n'
+            '#kolom[\n'
+            '#pm(71);First part before table#pe(71)#linebreak(justify: true)\n'
+            ']\n\n'
+            '#tabel(jumlah-kolom: 2, penuh: true, kepala: 1, di-tempat: true, keputusan: "tempat", nomor: 3, label: [Table 3.], isi: [Cap])[\n'
+            '#table(columns: 2, table.header(table.cell()[A], table.cell()[B]), table.cell()[1], table.cell()[2])\n'
+            ']\n\n'
+            '#kolom[\n'
+            '#lanjutan[#pf(71, 1);Second part after table continues cleanly.#pe(71, bagian: 1)]\n'
+            ']\n'
+        )
+        dok = self._parse_dok(body)
+        blks = [b for b in dok["blocks"] if b["jenis"] == "paragraph"]
+        self.assertEqual(len(blks), 2)
+        b_pre, b_post = blks[0], blks[1]
+        self.assertEqual(b_pre["src"].get("pm"), 71)
+        self.assertTrue(b_pre["style"].get("justify_last"))
+        self.assertEqual(b_post["src"].get("pf_pm"), 71)
+        self.assertEqual(b_post["src"].get("pf_seg"), 1)
+
+        # Untouched render_body must preserve both parts verbatim
+        untouched = editor_blok.render_body(body, dok)
+        self.assertIn("#pm(71);First part before table#pe(71)#linebreak(justify: true)", untouched)
+        self.assertIn("#lanjutan[#pf(71, 1);Second part after table continues cleanly.#pe(71, bagian: 1)]", untouched)
+
+        # Applying Freeze stretch on the independent #pf(71, 1) block must wrap it in #beku(...)
+        b_post["style"]["unlocked_in_freeze"] = True
+        b_post["style"]["leading"] = 1.2
+        b_post["style"]["freeze_slot_h"] = 33.0
+        stretched = editor_blok.render_body(body, dok)
+        self.assertIn("#beku(0pt, 0pt, tanpa-inden: true, slot-h: 33pt, freeze-leading: 1.2pt)[#lanjutan[#pf(71, 1);Second part after table continues cleanly.", stretched)
+
+        # Roundtrip parse must recover leading & freeze_slot_h on the pf_pm block
+        dok2 = self._parse_dok(stretched)
+        b_post2 = next(b for b in dok2["blocks"] if b["src"].get("pf_pm") == 71)
+        self.assertAlmostEqual(b_post2["style"]["leading"], 1.2, places=2)
+        self.assertAlmostEqual(b_post2["style"]["freeze_slot_h"], 33.0, places=2)
+
+    def test_render_body_multi_seg_beku_kol_roundtrip_and_build_detectors(self):
+        for kind in ("paragraph", "reference"):
+            with self.subTest(kind=kind):
+                if kind == "paragraph":
+                    body = '#import "/template_jurnal.typ": *\n\n#pm(12);Part one text. Part two text.#pe(12)\n'
+                else:
+                    body = '#import "/template_jurnal.typ": *\n\n#referensi[#pm(12);Part one text. Part two text.#pe(12)]\n'
+                dok = self._parse_dok(body)
+                blk = dok["blocks"][0]
+                blk["src"]["seg_pieces"] = ["Part one text.", "Part two text."]
+                blk["style"]["unlocked_in_freeze"] = True
+                blk["style"]["seg_leadings"] = {"0": 0.0, "1": 1.1}
+                blk["style"]["seg_slot_hs"] = {"0": 44.0, "1": 33.0}
+
+                rendered = editor_blok.render_body(body, dok)
+                self.assertIn("#beku-kol(0pt, 0pt,", rendered)
+                self.assertIn("slot-hs: (44pt, 33pt)", rendered)
+                self.assertIn("freeze-leadings: (0pt, 1.1pt)", rendered)
+                self.assertIn("pisahkan-kolom: false", rendered)
+                if kind == "reference":
+                    self.assertIn("#lanjutan-ref[#pf(12, 1);Part two text.", rendered)
+
+                dok2 = self._parse_dok(rendered)
+                blk2 = dok2["blocks"][0]
+                self.assertEqual(blk2["jenis"], kind)
+                self.assertEqual(blk2["src"].get("seg_pieces"), ["Part one text.", "Part two text."])
+                self.assertAlmostEqual(blk2["style"]["seg_leadings"]["0"], 0.0, places=2)
+                self.assertAlmostEqual(blk2["style"]["seg_leadings"]["1"], 1.1, places=2)
+                self.assertAlmostEqual(blk2["style"]["seg_slot_hs"]["0"], 44.0, places=2)
+                self.assertAlmostEqual(blk2["style"]["seg_slot_hs"]["1"], 33.0, places=2)
+
+                self.assertIn(12, build.pm_beku_teks(rendered))
+                self.assertIn(12, build.pm_leading_teks(rendered))
+
+        # #pf(71, 1) wrapped in #beku(...) must also be detected and exempted in _rentang_pm_terkecuali
+        pf_body = "#beku(0pt, 0pt, slot-h: 33pt, freeze-leading: 1.2pt)[#lanjutan[#pf(71, 1);Continued.#pe(71, bagian: 1)]]"
+        self.assertIn(71, build.pm_beku_teks(pf_body))
+        self.assertIn(71, build.pm_leading_teks(pf_body))
+        pos_mock = {"frag-awal-71-1": [0, 15, 76.5, 110.0], "frag-akhir-71-1": [0, 15, 76.5, 132.0]}
+        rentang = build._rentang_pm_terkecuali(pos_mock, {71})
+        self.assertTrue(any(r[0] == 15 and r[1] == 0 and r[2] <= 110.0 and r[3] >= 132.0 for r in rentang))
+
+    def test_pecah_blok_memori_justify_last_and_reference_lanjutan(self):
+        # Verify deferral keys protect new stretch fields when cutting an already-stretched block
+        for k in ("leading", "freeze_slot_h", "seg_leadings", "seg_slot_hs", "freeze_w", "tracking"):
+            self.assertIn(k, editor_blok._FREEZE_DEFER_KEYS)
+
+        # 1) Splitting a paragraph sets justify_last=True, emits #linebreak(justify: true), and clears stretch keys
+        body_p = '#import "/template_jurnal.typ": *\n\n#kolom[\n#pm(5);Alpha beta gamma delta epsilon. Zeta eta theta iota.#pe(5)\n]\n'
+        dok_p = self._parse_dok(body_p)
+        blk_p = dok_p["blocks"][0]
+        blk_p["style"]["seg_leadings"] = {"0": 0.5, "1": 1.0}
+        blk_p["style"]["seg_slot_hs"] = {"0": 44.0, "1": 33.0}
+        blk_p["style"]["freeze_slot_h"] = 77.0
+        ok, info, _ = editor_blok._pecah_blok_memori(
+            dok_p, {"block_id": blk_p["id"], "split_ratio": 0.5, "colbreak": True}
+        )
+        self.assertTrue(ok)
+        new_id = info["new_id"]
+        b1 = next(b for b in dok_p["blocks"] if b["id"] == blk_p["id"])
+        b2 = next(b for b in dok_p["blocks"] if b["id"] == new_id)
+        self.assertTrue(b1["style"].get("justify_last"))
+        self.assertFalse(b1["style"].get("seg_leadings"))
+        self.assertFalse(b1["style"].get("seg_slot_hs"))
+        self.assertEqual(b1["style"].get("freeze_slot_h"), 0.0)
+        self.assertFalse(b2["style"].get("seg_leadings"))
+        self.assertFalse(b2["style"].get("seg_slot_hs"))
+        out_p = editor_blok.render_body(body_p, dok_p)
+        self.assertIn("#linebreak(justify: true)", out_p)
+
+        # 2) Splitting a reference preserves justify_last=True on first half and wraps second half in #lanjutan-ref[...]
+        body_r = '#import "/template_jurnal.typ": *\n\n#kolom[\n#referensi[#pm(6);Author, A. (2024). Journal of Testing, 10(2), 100-120.#pe(6)]\n]\n'
+        dok_r = self._parse_dok(body_r)
+        bid_r = dok_r["blocks"][0]["id"]
+        ok_r, info_r, _ = editor_blok._pecah_blok_memori(
+            dok_r, {"block_id": bid_r, "split_ratio": 0.5, "colbreak": True}
+        )
+        self.assertTrue(ok_r)
+        new_id_r = info_r["new_id"]
+        br1 = next(b for b in dok_r["blocks"] if b["id"] == bid_r)
+        br2 = next(b for b in dok_r["blocks"] if b["id"] == new_id_r)
+        self.assertTrue(br1["style"].get("justify_last"))
+        self.assertEqual(br2["src"].get("form"), "lanjutan_ref")
+        out_r = editor_blok.render_body(body_r, dok_r)
+        self.assertIn("#linebreak(justify: true)", out_r)
+        self.assertIn("#lanjutan-ref[", out_r)
+
+    def test_typst_multi_seg_beku_kol_zero_shift_and_cut_justify(self):
+        try:
+            import pymupdf as fitz
+        except ImportError:
+            import fitz
+        kerja_dir = BASE / "kerja"
+        kerja_dir.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=kerja_dir) as td:
+            td_p = Path(td)
+            rel_td = os.path.relpath(td_p, BASE).replace("\\", "/")
+            (td_p / "meta.json").write_text(json.dumps({
+                "judul": "Multi Seg Zero Shift QA",
+                "judul_kalimat": "Multi seg zero shift qa",
+                "penulis": [{"nama": "Author One", "afiliasi": "1", "korespondensi": True}],
+                "afiliasi": ["Inst"],
+                "afiliasi_nomor": ["1"],
+                "email": "a@example.com",
+                "riwayat": {"diterima": "1", "disetujui": "2", "terbit": "3"},
+                "abstrak": " ".join(["Abstract"] * 25),
+                "kata_kunci": ["a", "b"],
+                "sitasi_penulis": "Author, A.",
+                "header_ganjil": "Author",
+                "terbitan": {"volume": 6, "nomor": 2, "edisi": "December", "tahun": 2026, "halaman_awal": 1},
+                "_halaman_akhir": 3,
+            }), encoding="utf-8")
+            main_typ = td_p / "main.typ"
+            pdf_out = td_p / "hasil.pdf"
+
+            def _compile(body_src):
+                (td_p / "body.typ").write_text('#import "/template_jurnal.typ": *\n' + body_src, encoding="utf-8")
+                main_typ.write_text(
+                    '#import "/template_jurnal.typ": *\n'
+                    '#let cfg = json("/jurnal/bsscd/config.json")\n'
+                    f'#let meta = json("/{rel_td}/meta.json")\n'
+                    '#show: artikel.with(cfg, meta)\n'
+                    f'#include "/{rel_td}/body.typ"\n',
+                    encoding="utf-8",
+                )
+                subprocess.run(
+                    [build.TYPST, "compile", "--root", str(BASE),
+                     "--font-path", str(BASE / "fonts"), str(main_typ), str(pdf_out)],
+                    check=True, capture_output=True,
+                )
+                pos, err = build.kueri_posisi(str(main_typ))
+                self.assertIsNotNone(pos, err)
+                return pos
+
+            p_lead = "This introductory filler fills the upper region of column one steadily across several normal lines so that the following multi-segment paragraph lands near the column bottom and wraps naturally into column two without awkward manual breaks. " * 4
+            p_multi_1 = "First segment of the multi-column paragraph sits near the bottom of column one before flowing upward."
+            p_multi_2 = "Second segment continues cleanly at the top of column two with enough sentences to test stretching."
+            p_after = "Downstream paragraph after the multi-segment block must keep its exact position."
+            tbl = (
+                '#tabel(jumlah-kolom: 2, penuh: false, kepala: 1, di-tempat: true, keputusan: "tempat", nomor: 1, label: [Table 1.], isi: [Downstream])[\n'
+                '#table(columns: 2, table.header(table.cell()[A], table.cell()[B]), table.cell()[1], table.cell()[2])\n'
+                ']\n'
+            )
+            # Compile baseline with unstretched #beku-kol and stretched seg 1
+            body_beku_0 = (
+                f'#kolom[\n#pm(1);{p_lead} #pe(1)\n\n'
+                f'#beku-kol(0pt, 0pt, slot-hs: (33pt, 33pt), freeze-leadings: (0pt, 0pt), pisahkan-kolom: false)[#pm(2);{p_multi_1}][{p_multi_2}#pe(2)]\n\n'
+                f'#pm(3);{p_after} #pe(3)\n]\n\n{tbl}'
+            )
+            pos_b0 = _compile(body_beku_0)
+            body_beku_1 = body_beku_0.replace("freeze-leadings: (0pt, 0pt)", "freeze-leadings: (0pt, 1.0pt)")
+            pos_b1 = _compile(body_beku_1)
+            self.assertAlmostEqual(pos_b1["pm-3"][3], pos_b0["pm-3"][3], delta=0.05)
+            self.assertAlmostEqual(pos_b1["objek-info-1"][3], pos_b0["objek-info-1"][3], delta=0.05)
+            self.assertEqual(build.baris_luar_grid(str(pdf_out), pos_b1, body_beku_1), [])
+            self.assertEqual(build.lubang_kolom(str(pdf_out), pos_b1, {pos_b1["pm-2"][1]: True}, body_beku_1), [])
+
+            # Also verify #linebreak(justify: true) stretches the last line of the first half across column 1
+            just_line = "First half ends with words to justify cleanly."
+            ragged_body = f'#kolom[\n#pm(1);Beginning text fills first line cleanly. {just_line}#linebreak()\n\n#colbreak()\n#lanjutan[Second half in col two.]\n]\n'
+            just_body = ragged_body.replace("#linebreak()", "#linebreak(justify: true)")
+
+            def _last_x1_col1(b_src):
+                _compile(b_src)
+                doc_pdf = fitz.open(str(pdf_out))
+                try:
+                    d = doc_pdf[0].get_text("dict")
+                    xs = []
+                    for blk in d.get("blocks", []):
+                        for ln in blk.get("lines", []):
+                            bbox = ln.get("bbox", [0, 0, 0, 0])
+                            txt = "".join(s.get("text", "") for s in ln.get("spans", []))
+                            if "justify cleanly" in txt and bbox[0] < 200:
+                                xs.append(bbox[2])
+                    return max(xs)
+                finally:
+                    doc_pdf.close()
+
+            x1_ragged = _last_x1_col1(ragged_body)
+            x1_just = _last_x1_col1(just_body)
+            self.assertLess(x1_ragged, 275.0)
+            self.assertGreaterEqual(x1_just, 285.0)
+
+    def test_simpan_peta_normalizes_baseline_top_for_lanjutan_pf_and_reference(self):
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "meta.json").write_text(json.dumps({"terbitan": {"halaman_awal": 868}}), encoding="utf-8")
+            (Path(td) / "body.typ").write_text(
+                '#import "/template_jurnal.typ": *\n\n'
+                '#kolom[\n'
+                '#lanjutan[#pf(71, 1);Post table continuation.#pe(71, bagian: 1)]\n\n'
+                '#referensi[#pm(95);Cross page ref entry.#pe(95)]\n'
+                ']\n',
+                encoding="utf-8",
+            )
+            pos = {
+                "frag-awal-71-1": [0, 15, 76.535, 408.2],
+                "frag-akhir-71-1": [0, 15, 250.0, 474.2],
+                "pm-95": [0, 19, 305.135, 716.2],
+                "frag-awal-95-0": [0, 19, 305.135, 716.2],
+                "frag-akhir-95-0": [0, 20, 250.0, 111.2],
+            }
+            editor_blok._simpan_peta_tata_letak(td, pos, halaman=20)
+            peta = json.loads((Path(td) / "layout_map.json").read_text(encoding="utf-8"))
+            s_pf = [s for s in peta["blocks"] if s["id"] == "p-001"]
+            s_ref = [s for s in peta["blocks"] if s["id"] == "ref-001"]
+            self.assertEqual(len(s_pf), 1)
+            self.assertAlmostEqual(s_pf[0]["y"], 399.4, delta=0.1)
+            self.assertAlmostEqual(s_pf[0]["height"], 77.0, delta=0.1)
+            self.assertEqual(len(s_ref), 2)
+            self.assertAlmostEqual(s_ref[0]["y"], 707.4, delta=0.1)
+            self.assertAlmostEqual(s_ref[0]["height"], 55.0, delta=0.1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

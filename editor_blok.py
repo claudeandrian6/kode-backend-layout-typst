@@ -282,9 +282,10 @@ def lepas_kurung(nilai, buka="[", tutup="]"):
 def gaya_teks_bawaan():
     return {"tracking": 0.0, "leading": 0.0, "spacing_above": 0.0,
             "spacing_below": 0.0, "break_before": "none", "keep_with_next": False,
-            "no_indent": False,
+            "no_indent": False, "justify_last": False,
             "frozen": False, "unlocked_in_freeze": False, "freeze_x": 0.0, "freeze_y": 0.0,
-            "freeze_w": 0.0, "freeze_slot_h": 0.0}
+            "freeze_w": 0.0, "freeze_slot_h": 0.0,
+            "seg_leadings": {}, "seg_slot_hs": {}}
 
 
 def gaya_gambar_bawaan():
@@ -356,8 +357,31 @@ def normal_gaya(jenis, gaya):
             hasil["break_before"] = "none"
         hasil["keep_with_next"] = bool(hasil.get("keep_with_next"))
         hasil["no_indent"] = bool(hasil.get("no_indent", False))
+        hasil["justify_last"] = bool(hasil.get("justify_last", False))
         fw = angka(hasil.get("freeze_w"), 0.0)
         hasil["freeze_w"] = round(clamp(fw, 80.0, LEBAR_TEKS), 3) if fw > 1.0 else 0.0
+        raw_sl = hasil.get("seg_leadings")
+        clean_sl = {}
+        if isinstance(raw_sl, dict):
+            for rk, rv in raw_sl.items():
+                try:
+                    ik = str(int(rk))
+                except (TypeError, ValueError):
+                    continue
+                clean_sl[ik] = round(clamp(angka(rv, 0.0), -6.0, 12.0), 3)
+        hasil["seg_leadings"] = clean_sl
+        raw_shs = hasil.get("seg_slot_hs")
+        clean_shs = {}
+        if isinstance(raw_shs, dict):
+            for rk, rv in raw_shs.items():
+                try:
+                    ik = str(int(rk))
+                except (TypeError, ValueError):
+                    continue
+                shv = angka(rv, 0.0)
+                if shv > 1.0:
+                    clean_shs[ik] = round(clamp(shv, 11.0, 760.0), 3)
+        hasil["seg_slot_hs"] = clean_shs
     elif jenis == "figure":
         style = gaya
         hasil["width_pct"] = clamp(angka(hasil.get("width_pct"), 100.0), *BATAS_LEBAR_GAMBAR)
@@ -395,7 +419,9 @@ def normal_gaya(jenis, gaya):
         hasil["frozen"] = (bool(hasil.get("frozen")) or abs(hasil["freeze_x"]) > 0.05
                            or abs(hasil["freeze_y"]) > 0.05
                            or hasil.get("freeze_w", 0.0) > 1.0
-                           or hasil.get("freeze_slot_h", 0.0) > 1.0)
+                           or hasil.get("freeze_slot_h", 0.0) > 1.0
+                           or any(abs(v) > 0.0005 for v in (hasil.get("seg_leadings") or {}).values())
+                           or bool(hasil.get("seg_slot_hs")))
     return hasil
 
 
@@ -624,6 +650,7 @@ _RE_LABEL_GANTUNG = re.compile(r"^(#label-gantung\((?:[^()\n]|\([^)\n]*\))*\))\[
 _RE_WAWANCARA = re.compile(r"^(#wawancara)\[#pm\((\d+)\);(.*)\]\s*$")
 _RE_LANJUTAN = re.compile(r"^#(lanjutan(?:-ref)?)\[(.*)\]\s*$")
 _RE_LANJUTAN_PM = re.compile(r"^#(lanjutan(?:-ref)?)\[#pm\((\d+)\);(.*)\]\s*$")
+_RE_LANJUTAN_PF = re.compile(r"^#(lanjutan(?:-ref)?)\[#pf\((\d+),\s*(\d+)\);(.*)\]\s*$")
 _RE_GAMBAR = re.compile(r"^#gambar\((.*)\)\s*$")
 _RE_TABEL = re.compile(r"^#(tabel|tabel-panjang)\(")
 _RE_MULAI_TABEL = re.compile(r"^(#(?:tabel|tabel-panjang)\()")
@@ -632,18 +659,68 @@ _RE_HAPUS_DIRECTIVE = re.compile(r"//\s*ed:[a-z0-9_-]+")
 _RE_BLOK_STICKY = re.compile(r"^#block\(sticky: true\)\[$")
 
 
-def _buang_penanda_akhir(s):
+_RE_PE_ONLY = re.compile(r"#pe\(\d+(?:,\s*bagian:\s*\d+)?\)")
+
+
+def _buang_penanda_akhir(s, buang_pf=True):
     s = re.sub(r'#metadata\("akhir"\)#label\("blk-akhir-[^"]*"\)', "", s)
-    return _RE_PE_PF.sub("", s).rstrip()
+    if buang_pf:
+        return _RE_PE_PF.sub("", s).rstrip()
+    return _RE_PE_ONLY.sub("", s).rstrip()
 
 
-def _bersih_isi_potong_kol(isi_bag, pm_num=None):
+def _lepas_linebreak_justify(s):
+    """Lepas #linebreak(justify: true) di akhir baris, kembalikan (s_bersih, ada_justify_last)."""
+    if not s or "#linebreak(justify:" not in s:
+        return s, False
+    baru = re.sub(r"\s*#linebreak\(justify:\s*true\)\s*(?=(?:#pe\([^)]*\)\s*|#metadata\([^)]*\)#label\([^)]*\)\s*)*$)", "", s.rstrip())
+    if baru != s.rstrip():
+        return baru.rstrip(), True
+    return s, False
+
+
+def _buka_bungkus_potongan_kol(pot):
+    """Buka pembungkus #referensi/#lanjutan-ref/#wawancara/#lanjutan pada potongan #beku-kol."""
+    p = pot.strip()
+    prefix_tag = ""
+    for pfx in ("#referensi", "#lanjutan-ref", "#wawancara", "#lanjutan"):
+        m_w = re.match(r"^(%s(?:\([^)\n]*\))?)\[" % re.escape(pfx), p)
+        if m_w and cari_penutup(p, m_w.end() - 1, "[", "]") == len(p) - 1:
+            prefix_tag = m_w.group(1)
+            p = p[m_w.end():-1].strip()
+            break
+    return prefix_tag, p
+
+
+def _bersih_isi_potong_kol(isi_bag, pm_num=None, kembalikan_prefix=False):
     """Lepas penanda fragmen #pf/#pe/#linebreak(justify: true) internal pada segmen #beku-kol."""
     s = isi_bag.strip()
+    prefix_tag, s = _buka_bungkus_potongan_kol(s)
+    s = re.sub(r"^#pm\(\d+\);?", "", s).strip()
     s = re.sub(r"^#pf\(\d+,\s*\d+\);?", "", s).strip()
     s = re.sub(r"\s*#linebreak\(justify:\s*true\)\s*$", "", s).strip()
     s = re.sub(r"\s*#pe\(\d+(?:,\s*bagian:\s*\d+)?\)\s*(?:#linebreak\(justify:\s*true\)\s*)?$", "", s).strip()
+    if kembalikan_prefix:
+        return prefix_tag, s
     return s
+
+
+def _parse_tuple_pt_dict(args_str, nama_arg, lo, hi, min_gt=None):
+    m_tup = re.search(r"\b%s\s*:\s*\(([^)]*)\)" % re.escape(nama_arg), args_str)
+    if not m_tup:
+        return {}
+    out = {}
+    items = [p.strip() for p in m_tup.group(1).split(",") if p.strip()]
+    for idx, it in enumerate(items):
+        if it in ("none", "auto"):
+            continue
+        val = angka(it.replace("pt", "").strip(), None)
+        if val is None:
+            continue
+        if min_gt is not None and val <= min_gt:
+            continue
+        out[str(idx)] = round(clamp(val, lo, hi), 3)
+    return out
 
 
 def _ekstrak_beku_detail(s):
@@ -685,7 +762,9 @@ def _ekstrak_beku_detail(s):
         if not potongan:
             return s, 0.0, 0.0, False, False
         gaya_pre = ""
+        outer_prefix = ""
         cleaned = []
+        last_just = False
         for idx, pot in enumerate(potongan):
             mg = re.match(r"^\s*(#gaya-teks\([^)]*\)\[)", pot)
             pot_work = pot
@@ -693,13 +772,40 @@ def _ekstrak_beku_detail(s):
                 if idx == 0:
                     gaya_pre = mg.group(1)
                 pot_work = pot[mg.end():pot.rfind("]")]
-            pot_work = _buang_penanda_akhir(pot_work)
-            cleaned.append(_bersih_isi_potong_kol(pot_work))
+            pot_work = _buang_penanda_akhir(pot_work, buang_pf=False)
+            if idx == len(potongan) - 1:
+                pot_work, last_just = _lepas_linebreak_justify(pot_work)
+            pfx_i, isi_i = _bersih_isi_potong_kol(pot_work, kembalikan_prefix=True)
+            if idx == 0 and (
+                pfx_i in ("#referensi", "#wawancara", "#lanjutan", "#lanjutan-ref")
+                or pfx_i.startswith("#referensi(")
+            ):
+                outer_prefix = pfx_i
+            m_pm_i = re.match(r"^#pm\((\d+)\);?", pot_work.strip())
+            if idx == 0 and m_pm_i and not outer_prefix:
+                # pertahankan #pm(N); di potongan pertama agar _urai_baris_teks mendeteksinya
+                cleaned.append("#pm(%s);%s" % (m_pm_i.group(1), isi_i))
+            else:
+                if idx == 0 and outer_prefix:
+                    m_pm_inner = re.search(r"#pm\((\d+)\);", pot_work)
+                    m_pf_inner = None if m_pm_inner else re.search(r"#pf\((\d+),\s*(\d+)\);", pot_work)
+                    if m_pm_inner:
+                        tag_awal = "#pm(%s);" % m_pm_inner.group(1)
+                    elif m_pf_inner:
+                        tag_awal = "#pf(%s, %s);" % (m_pf_inner.group(1), m_pf_inner.group(2))
+                    else:
+                        tag_awal = ""
+                    cleaned.append(tag_awal + isi_i)
+                else:
+                    cleaned.append(isi_i)
         isi_gabung = " ".join(c for c in cleaned if c)
-        # Pindahkan #pm(...) yang sudah ada di cleaned[0] dan tutup dengan #pe(pm) bila ada
-        m_pm = re.match(r"^#pm\((\d+)\);", isi_gabung)
+        m_pm = re.search(r"#pm\((\d+)\);", isi_gabung)
         if m_pm:
             isi_gabung = "%s #pe(%s)" % (isi_gabung, m_pm.group(1))
+        if last_just:
+            isi_gabung = "%s#linebreak(justify: true)" % isi_gabung
+        if outer_prefix:
+            isi_gabung = "%s[%s]" % (outer_prefix, isi_gabung)
         if gaya_pre:
             isi_gabung = gaya_pre + isi_gabung + "]"
         isi = s[:m.start()] + isi_gabung + s[pos:]
@@ -717,9 +823,10 @@ def _ekstrak_beku_detail(s):
 
 
 def _ekstrak_beku_extra(s):
-    """Ambil parameter freeze-w, slot-h, freeze-leading, freeze-tracking dari #beku(...)."""
+    """Ambil parameter freeze-w, slot-h, freeze-leading, freeze-tracking, slot-hs, freeze-leadings dari #beku/#beku-kol."""
     extra = {}
-    m = re.search(r"#beku\(", s)
+    m_kol = re.search(r"#beku-kol\(", s)
+    m = m_kol or re.search(r"#beku\(", s)
     if not m:
         return extra
     kp = m.end() - 1
@@ -727,6 +834,32 @@ def _ekstrak_beku_extra(s):
     if kt < 0:
         return extra
     args_str = s[kp + 1:kt]
+    if m_kol:
+        shs = _parse_tuple_pt_dict(args_str, "slot-hs", 11.0, 760.0, min_gt=1.0)
+        if shs:
+            extra["seg_slot_hs"] = shs
+        fls = _parse_tuple_pt_dict(args_str, "freeze-leadings", -6.0, 12.0)
+        if fls:
+            extra["seg_leadings"] = fls
+        pot_pieces = []
+        pos = kt + 1
+        while pos < len(s):
+            while pos < len(s) and s[pos].isspace():
+                pos += 1
+            if pos >= len(s) or s[pos] != "[":
+                break
+            k_end = cari_penutup(s, pos, "[", "]")
+            if k_end < 0:
+                break
+            pot_w = _buang_penanda_akhir(s[pos + 1:k_end])
+            mg = re.match(r"^\s*(#gaya-teks\([^)]*\)\[)", pot_w)
+            if mg and pot_w.rstrip().endswith("]"):
+                pot_w = pot_w[mg.end():pot_w.rfind("]")]
+            pot_pieces.append(_bersih_isi_potong_kol(pot_w))
+            pos = k_end + 1
+        if len(pot_pieces) >= 2 and all(pot_pieces):
+            extra["seg_pieces"] = pot_pieces
+        return extra
     for kunci, nama, lo, hi in (
         ("freeze-w", "freeze_w", 80.0, LEBAR_TEKS),
         ("slot-h", "freeze_slot_h", 11.0, 760.0),
@@ -789,8 +922,8 @@ def _buang_gaya_wrapper(s):
 
 
 def _urai_baris_teks(baris):
-    """Kembalikan dict blok dari satu baris ber-#pm, atau None."""
-    baris = _buang_penanda_akhir(baris)
+    """Kembalikan dict blok dari satu baris ber-#pm/#pf, atau None."""
+    baris = _buang_penanda_akhir(baris, buang_pf=False)
     beku_extra = _ekstrak_beku_extra(baris)
     baris, fx, fy, ada_beku, tanpa_inden = _ekstrak_beku_detail(baris)
     baris, gaya_extra = _ekstrak_gaya_set_wrapper(baris)
@@ -827,9 +960,25 @@ def _urai_baris_teks(baris):
                         else:
                             m = _RE_LANJUTAN_PM.match(baris)
                             if m:
-                                res = {"jenis": "paragraph", "pm": int(m.group(2)), "content": m.group(3),
-                                       "prefix": "#" + m.group(1) + "[", "form": "lanjutan_para"}
+                                is_ref_l = (m.group(1) == "lanjutan-ref")
+                                res = {"jenis": "reference" if is_ref_l else "paragraph",
+                                       "pm": int(m.group(2)), "content": m.group(3),
+                                       "prefix": "#" + m.group(1) + "[",
+                                       "form": "lanjutan_ref" if is_ref_l else "lanjutan_para",
+                                       "no_indent": True}
+                            else:
+                                m = _RE_LANJUTAN_PF.match(baris)
+                                if m:
+                                    is_ref_l = (m.group(1) == "lanjutan-ref")
+                                    res = {"jenis": "reference" if is_ref_l else "paragraph",
+                                           "pf_pm": int(m.group(2)), "pf_seg": int(m.group(3)),
+                                           "content": m.group(4), "prefix": "#" + m.group(1) + "[",
+                                           "form": "lanjutan_pf", "no_indent": True}
     if res:
+        c_clean, has_jlast = _lepas_linebreak_justify(res.get("content", ""))
+        res["content"] = _RE_PE_PF.sub("", c_clean).rstrip()
+        if has_jlast:
+            res["justify_last"] = True
         if tanpa_inden:
             res["no_indent"] = True
         merged_extra = dict(gaya_extra)
@@ -1010,8 +1159,8 @@ def parse_body(body):
                          or angka(panggil["args"].get("lebar-word", "0pt").replace("pt", "")) > LEBAR_KOLOM * 1.25})
             i += 1
             continue
-        # lanjutan hasil ratakan_kolom: gabung ke blok teks sebelumnya (bukan #lanjutan[#pm(N);...])
-        ml = _RE_LANJUTAN.match(b) if not _RE_LANJUTAN_PM.match(b) else None
+        # lanjutan hasil ratakan_kolom: gabung ke blok teks sebelumnya (bukan #lanjutan[#pm(N);...] atau #lanjutan[#pf(N, k);...])
+        ml = _RE_LANJUTAN.match(b) if not (_RE_LANJUTAN_PM.match(b) or _RE_LANJUTAN_PF.match(b)) else None
         if ml and blok:
             pending_break = None
             sebelumnya = blok[-1]
@@ -1392,6 +1541,7 @@ def _crop_dari_args(args):
 def blok_dari_parse(parsed, lama=None):
     """Beri id + style pada hasil parse, pertahankan id/style dari dokumen lama."""
     lama_pm = {}
+    lama_pf = {}
     lama_obj = {}
     lama_id = {}
     if lama:
@@ -1401,6 +1551,8 @@ def blok_dari_parse(parsed, lama=None):
             src = b.get("src", {})
             if src.get("pm"):
                 lama_pm[(b.get("jenis"), src["pm"])] = b
+            if src.get("pf_pm"):
+                lama_pf[(src["pf_pm"], src.get("pf_seg", 1))] = b
             if src.get("nomor"):
                 lama_obj[(b.get("jenis"), src["nomor"])] = b
             if b.get("id"):
@@ -1411,10 +1563,18 @@ def blok_dari_parse(parsed, lama=None):
         j = b["jenis"]
         hitung[j] = hitung.get(j, 0) + 1
         lama_b = None
-        if b.get("pm"):
+        if b.get("pf_pm"):
+            lama_b = lama_pf.get((b["pf_pm"], b.get("pf_seg", 1)))
+        elif b.get("pm"):
             lama_b = lama_pm.get((j, b["pm"])) or lama_pm.get(("paragraph", b["pm"]))
         if not lama_b and b.get("nomor"):
             lama_b = lama_obj.get((j, b["nomor"]))
+        src_teks = {"kind": "text", "pm": b.get("pm"), "form": b.get("form") or j, "prefix": b.get("prefix", "")}
+        if b.get("pf_pm"):
+            src_teks["pf_pm"] = b["pf_pm"]
+            src_teks["pf_seg"] = b.get("pf_seg", 1)
+        if b.get("seg_pieces"):
+            src_teks["seg_pieces"] = b["seg_pieces"]
         blok = {
             "jenis": j,
             "tipe": _tipe_teks(j) if j != "figure" and j != "table" else j,
@@ -1428,7 +1588,7 @@ def blok_dari_parse(parsed, lama=None):
             "panggil": b.get("panggil", {}),
             "table_body": b.get("table_body", ""),
             "penuh": b.get("penuh", False),
-            "src": {"kind": "text", "pm": b.get("pm"), "form": b.get("form") or j, "prefix": b.get("prefix", "")},
+            "src": src_teks,
         }
         if b.get("hapus_lanjutan"):
             blok["hapus_lanjutan"] = b["hapus_lanjutan"]
@@ -1534,16 +1694,29 @@ def blok_dari_parse(parsed, lama=None):
                 style_teks["freeze_x"] = b["freeze_x"]
             if "freeze_y" in b:
                 style_teks["freeze_y"] = b["freeze_y"]
-            for fk in ("freeze_w", "freeze_slot_h", "tracking", "leading"):
-                if fk in b and (fk not in lama_st or abs(angka(lama_st.get(fk))) <= 0.0005):
-                    style_teks[fk] = b[fk]
+            for fk in ("freeze_w", "freeze_slot_h", "tracking", "leading", "seg_leadings", "seg_slot_hs"):
+                val_b = b.get(fk)
+                if val_b:
+                    val_lama = lama_st.get(fk)
+                    if fk in ("seg_leadings", "seg_slot_hs"):
+                        if not val_lama:
+                            style_teks[fk] = val_b
+                    elif fk not in lama_st or abs(angka(val_lama)) <= 0.0005:
+                        style_teks[fk] = val_b
             if b.get("no_indent"):
                 style_teks["no_indent"] = True
+            if b.get("justify_last"):
+                style_teks["justify_last"] = True
             blok["style"] = normal_gaya(blok["tipe"], style_teks)
         if lama_b:
             blok["id"] = lama_b.get("id")
             blok["_lama"] = True
-            if b.get("pm") and lama_b.get("src", {}).get("pm") == b.get("pm"):
+            same_anchor = (
+                (b.get("pm") and lama_b.get("src", {}).get("pm") == b.get("pm"))
+                or (b.get("pf_pm") and lama_b.get("src", {}).get("pf_pm") == b.get("pf_pm")
+                    and lama_b.get("src", {}).get("pf_seg") == b.get("pf_seg"))
+            )
+            if same_anchor:
                 lama_st = lama_b.get("style") or {}
                 style_lama = dict(lama_st)
                 if b.get("break_before") and "break_before" not in lama_st:
@@ -1556,11 +1729,19 @@ def blok_dari_parse(parsed, lama=None):
                     style_lama["freeze_x"] = b["freeze_x"]
                 if "freeze_y" in b:
                     style_lama["freeze_y"] = b["freeze_y"]
-                for fk in ("freeze_w", "freeze_slot_h", "tracking", "leading"):
-                    if fk in b and (fk not in lama_st or abs(angka(lama_st.get(fk))) <= 0.0005):
-                        style_lama[fk] = b[fk]
+                for fk in ("freeze_w", "freeze_slot_h", "tracking", "leading", "seg_leadings", "seg_slot_hs"):
+                    val_b = b.get(fk)
+                    if val_b:
+                        val_lama = lama_st.get(fk)
+                        if fk in ("seg_leadings", "seg_slot_hs"):
+                            if not val_lama:
+                                style_lama[fk] = val_b
+                        elif fk not in lama_st or abs(angka(val_lama)) <= 0.0005:
+                            style_lama[fk] = val_b
                 if b.get("no_indent") and "no_indent" not in lama_st:
                     style_lama["no_indent"] = True
+                if b.get("justify_last") and "justify_last" not in lama_st:
+                    style_lama["justify_last"] = True
                 blok["style"] = normal_gaya(blok["tipe"], style_lama)
         if not blok.get("id"):
             blok["id"] = _id_baru(j, hitung[j])
@@ -1721,13 +1902,24 @@ def _bungkus_gaya_teks(blok, isi):
 
 def render_teks(blok, lewatkan_gaya=False):
     src = blok.get("src", {})
+    st = blok.get("style", {}) or {}
     isi = _RE_PE_PF.sub("", blok.get("content", "")).rstrip()
-    # Spasi sebelum penanda mencegah auto-link Typst menelan metadata akhir
-    # pada teks yang berakhir dengan URL tanpa pemisah; #pe(pm) wajib untuk QA ketat.
-    pe_tag = ("#pe(%s)" % src.get("pm")) if src.get("pm") else ""
-    isi += (" " + pe_tag if pe_tag else "") + " " + _penanda_akhir(blok)
+    isi, _ = _lepas_linebreak_justify(isi)
+    pf_pm = src.get("pf_pm")
+    pf_seg = src.get("pf_seg")
+    if pf_pm:
+        pe_tag = "#pe(%s, bagian: %s)" % (pf_pm, pf_seg or 1)
+    elif src.get("pm"):
+        pe_tag = "#pe(%s)" % src.get("pm")
+    else:
+        pe_tag = ""
+    just_tag = "#linebreak(justify: true)" if st.get("justify_last") else ""
+    isi += (" " + pe_tag if pe_tag else "") + " " + _penanda_akhir(blok) + just_tag
     j = src.get("form") or blok.get("jenis")
-    if j == "heading":
+    if pf_pm:
+        pfx = src.get("prefix") or ("#lanjutan-ref[" if blok.get("jenis") == "reference" else "#lanjutan[")
+        hasil = "%s#pf(%s, %s);%s]" % (pfx, pf_pm, pf_seg or 1, isi)
+    elif j == "heading":
         hasil = "%s #pm(%s);%s" % ("=" * int(blok.get("level") or 1), src.get("pm"), isi)
     elif j == "paragraph":
         hasil = "#pm(%s);%s" % (src.get("pm"), isi)
@@ -1983,9 +2175,16 @@ def _rentang_blok_body(baris, blok):
                 return i, akhir
         return None
     pm = src.get("pm")
-    if not pm:
+    pf_pm = src.get("pf_pm")
+    if pf_pm:
+        pf_seg = int(src.get("pf_seg") or 1)
+        pola = re.compile(
+            r"^(?:#beku(?:-kol)?\([^)]*\)\[\s*)?(?:#\[(?:\s*#set\s+(?:text|par)\([^)\n]+\)\s*;)+\s*)?"
+            r"#(?:lanjutan(?:-ref)?)\[#pf\(%d,\s*%d\);" % (int(pf_pm), pf_seg))
+    elif pm:
+        pola = _pola_pm_baris(pm)
+    else:
         return None
-    pola = _pola_pm_baris(pm)
     for i, teks in enumerate(baris):
         if pola.match(teks):
             akhir = _rentang_akhir_pernyataan(baris, i)
@@ -2197,9 +2396,15 @@ def pindahkan_blok(folder, block_ids, target_id, posisi, placement=None):
     return hasil
 
 
-def _render_baris_beku_kol(blk, baris_baru, fx, fy, no_indent, seg_pieces):
-    """Render paragraf beku lintas-kolom ke dalam #beku-kol(fx, fy)[seg0][seg1]..."""
-    pm = (blk.get("src") or {}).get("pm")
+def _render_baris_beku_kol(blk, baris_baru, fx, fy, no_indent, seg_pieces,
+                           seg_slot_hs=None, seg_leadings=None, pisahkan_kolom=True):
+    """Render paragraf/referensi beku lintas-kolom ke dalam #beku-kol(fx, fy, ...)[seg0][seg1]..."""
+    src = blk.get("src") or {}
+    st = blk.get("style", {}) or {}
+    pm = src.get("pm")
+    pf_pm = src.get("pf_pm")
+    pf_seg = int(src.get("pf_seg") or 1)
+    jenis = blk.get("jenis", "paragraph")
     akhir_tag = _penanda_akhir(blk)
     gaya_pre = ""
     mg = re.match(r"^(#gaya-teks\([^)]*\)\[)", baris_baru)
@@ -2207,23 +2412,57 @@ def _render_baris_beku_kol(blk, baris_baru, fx, fy, no_indent, seg_pieces):
         gaya_pre = mg.group(1)
     potongan = []
     last_i = len(seg_pieces) - 1
+    just_last = bool(st.get("justify_last"))
     for i, seg_txt in enumerate(seg_pieces):
         seg_body = seg_txt.strip()
         if i == 0:
-            awal_tag = ("#pm(%s);" % pm) if pm else ""
-            tutup_tag = ("#pe(%s)" % pm) if pm else ""
+            if pf_pm:
+                awal_tag = "#pf(%s, %d);" % (pf_pm, pf_seg)
+                tutup_tag = "#pe(%s, bagian: %d)" % (pf_pm, pf_seg)
+            else:
+                awal_tag = ("#pm(%s);" % pm) if pm else ""
+                tutup_tag = ("#pe(%s)" % pm) if pm else ""
             isi_i = "%s%s%s#linebreak(justify: true)" % (awal_tag, seg_body, tutup_tag)
+            if jenis == "reference":
+                isi_i = "%s[%s]" % ("#lanjutan-ref" if pf_pm else "#referensi", isi_i)
+            elif jenis == "quote":
+                isi_i = "#wawancara[%s]" % isi_i
         else:
-            awal_tag = ("#pf(%s, %d);" % (pm, i)) if pm else ""
-            tutup_tag = ("#pe(%s, bagian: %d)" % (pm, i)) if pm else ""
+            bag_idx = (pf_seg + i) if pf_pm else i
+            tag_num = pf_pm or pm
+            awal_tag = ("#pf(%s, %d);" % (tag_num, bag_idx)) if tag_num else ""
+            tutup_tag = ("#pe(%s, bagian: %d)" % (tag_num, bag_idx)) if tag_num else ""
             if i < last_i:
                 isi_i = "%s%s%s#linebreak(justify: true)" % (awal_tag, seg_body, tutup_tag)
             else:
-                isi_i = "%s%s%s %s" % (awal_tag, seg_body, tutup_tag, akhir_tag)
+                tail_just = "#linebreak(justify: true)" if just_last else ""
+                isi_i = "%s%s%s %s%s" % (awal_tag, seg_body, tutup_tag, akhir_tag, tail_just)
+            if jenis == "reference":
+                isi_i = "#lanjutan-ref[%s]" % isi_i
+            elif jenis == "quote":
+                isi_i = "#lanjutan[%s]" % isi_i
         if gaya_pre:
             isi_i = "%s%s]" % (gaya_pre, isi_i)
         potongan.append("[%s]" % isi_i)
-    suffix = ", tanpa-inden: true" if no_indent else ""
+    args_extra = []
+    if no_indent:
+        args_extra.append("tanpa-inden: true")
+    if isinstance(seg_slot_hs, dict) and seg_slot_hs:
+        vals = []
+        for i in range(len(seg_pieces)):
+            v = angka(seg_slot_hs.get(str(i), seg_slot_hs.get(i)), 0.0)
+            vals.append(fmt_pt(v) if v > 1.0 else "none")
+        if any(v != "none" for v in vals):
+            args_extra.append("slot-hs: (%s)" % ", ".join(vals))
+    if isinstance(seg_leadings, dict) and any(abs(angka(v)) > 0.0005 for v in seg_leadings.values()):
+        vals = []
+        for i in range(len(seg_pieces)):
+            v = angka(seg_leadings.get(str(i), seg_leadings.get(i)), 0.0)
+            vals.append(fmt_pt(v) if abs(v) > 0.0005 else "0pt")
+        args_extra.append("freeze-leadings: (%s)" % ", ".join(vals))
+    if not pisahkan_kolom:
+        args_extra.append("pisahkan-kolom: false")
+    suffix = (", " + ", ".join(args_extra)) if args_extra else ""
     return "#beku-kol(%s, %s%s)%s" % (fmt_pt(fx), fmt_pt(fy), suffix, "".join(potongan))
 
 
@@ -2283,12 +2522,15 @@ def _baris_blok_teks(blk, multi_seg_ids=None, izinkan_pecah=True):
     slot_h = angka(st.get("freeze_slot_h"))
     trk = angka(st.get("tracking"))
     lead = angka(st.get("leading"))
+    seg_leadings = st.get("seg_leadings") or {}
+    seg_slot_hs = st.get("seg_slot_hs") or {}
+    has_seg_stretch = any(abs(angka(v)) > 0.0005 for v in seg_leadings.values())
     is_multi_seg = blk.get("id") in (multi_seg_ids or set())
-    has_freeze_geo = abs(fx) > 0.05 or abs(fy) > 0.05 or fw > 1.0 or slot_h > 1.0
+    has_freeze_geo = abs(fx) > 0.05 or abs(fy) > 0.05 or fw > 1.0 or slot_h > 1.0 or has_seg_stretch
     has_freeze_typo = (bool(st.get("frozen")) or bool(st.get("unlocked_in_freeze"))) and (
         abs(lead) > 0.0005 or abs(trk) > 0.0005
     )
-    if is_multi_seg and slot_h <= 1.0 and abs(fx) <= 0.05 and abs(fy) <= 0.05:
+    if is_multi_seg and slot_h <= 1.0 and abs(fx) <= 0.05 and abs(fy) <= 0.05 and not has_seg_stretch:
         has_freeze_box = False
         fw = 0.0
     else:
@@ -2297,15 +2539,24 @@ def _baris_blok_teks(blk, multi_seg_ids=None, izinkan_pecah=True):
     no_indent = bool(st.get("no_indent"))
     seg_pieces = (blk.get("src") or {}).get("seg_pieces")
     use_beku_kol = (is_beku and isinstance(seg_pieces, list) and len(seg_pieces) >= 2
-                    and blk.get("jenis") == "paragraph"
-                    and (abs(fx) > 0.05 or abs(fy) > 0.05)
+                    and blk.get("jenis") in ("paragraph", "reference", "quote")
                     and fw <= 1.0 and slot_h <= 1.0
                     and abs(lead) <= 0.0005
                     and abs(trk) <= 0.0005
-                    and st.get("break_before", "none") == "none")
+                    and st.get("break_before", "none") == "none"
+                    and (
+                        (blk.get("jenis") == "paragraph" and (abs(fx) > 0.05 or abs(fy) > 0.05))
+                        or has_seg_stretch
+                    ))
     baris_baru = render_teks(blk, lewatkan_gaya=has_freeze_box and not use_beku_kol)
     if use_beku_kol:
-        baris_baru = _render_baris_beku_kol(blk, baris_baru, fx, fy, no_indent, seg_pieces)
+        pisahkan_kol = bool(abs(fx) > 0.05 or abs(fy) > 0.05) and not has_seg_stretch
+        baris_baru = _render_baris_beku_kol(
+            blk, baris_baru, fx, fy, no_indent, seg_pieces,
+            seg_slot_hs=seg_slot_hs if has_seg_stretch else None,
+            seg_leadings=seg_leadings if has_seg_stretch else None,
+            pisahkan_kolom=pisahkan_kol,
+        )
     elif is_beku:
         extra_args = []
         if izinkan_pecah and blk.get("id") in (multi_seg_ids or set()) and not has_freeze_box:
@@ -2353,6 +2604,9 @@ def _blok_teks_tak_diubah(tb, blk, prev_break, isi_sumber):
         or abs(angka(st.get("spacing_above"))) > 0.0005
         or abs(angka(st.get("spacing_below"))) > 0.0005
         or bool(st.get("no_indent")) != bool(tb.get("no_indent"))
+        or bool(st.get("justify_last")) != bool(tb.get("justify_last"))
+        or (st.get("seg_leadings") or {}) != (tb.get("seg_leadings") or {})
+        or (st.get("seg_slot_hs") or {}) != (tb.get("seg_slot_hs") or {})
         or bool(st.get("keep_with_next"))
         or st.get("break_before", "none") != prev_break
     ):
@@ -2379,6 +2633,8 @@ def render_body(body_lama, dok, multi_seg_ids=None):
     blok = dok.get("blocks", [])
     peta_pm = {b["src"].get("pm"): b for b in blok
                if b.get("jenis") not in ("meta", "figure", "table") and b.get("src", {}).get("pm")}
+    peta_pf = {(b["src"].get("pf_pm"), b["src"].get("pf_seg", 1)): b for b in blok
+               if b.get("jenis") not in ("meta", "figure", "table") and b.get("src", {}).get("pf_pm")}
     peta_obj = {(b.get("jenis"), b["src"].get("nomor")): b for b in blok
                 if b.get("jenis") in ("figure", "table")}
     baru_setelah = {}
@@ -2402,6 +2658,7 @@ def render_body(body_lama, dok, multi_seg_ids=None):
                 _emit_baru(nb_id)
 
     dihapus_pm = set(dok.get("dihapus_pm", []))
+    dihapus_pf = set(tuple(x) for x in dok.get("dihapus_pf", []) if isinstance(x, (list, tuple)) and len(x) >= 2)
     dihapus_obj = set(dok.get("dihapus_objek", []))
     baris = body_lama.split("\n")
     out = []
@@ -2415,7 +2672,7 @@ def render_body(body_lama, dok, multi_seg_ids=None):
         # buang lanjutan lama hanya bila blok sumbernya baru saja ditulis ulang;
         # lanjutan pasca-#tabel (pindah_pita belah_par) atau #lanjutan[#pm(N);...] harus dipertahankan.
         ml = _RE_LANJUTAN.match(b)
-        if ml and not _RE_LANJUTAN_PM.match(b):
+        if ml and not (_RE_LANJUTAN_PM.match(b) or _RE_LANJUTAN_PF.match(b)):
             if drop_next_lanjutan:
                 drop_next_lanjutan = False
                 while out and not out[-1].strip():
@@ -2430,11 +2687,16 @@ def render_body(body_lama, dok, multi_seg_ids=None):
         if b.strip() and b.strip() not in ("#colbreak()", "#colbreak(weak: true)"):
             drop_next_lanjutan = False
         tb = _urai_baris_teks(_RE_META.sub("", b))
-        if tb and tb.get("pm") in dihapus_pm:
+        if tb and (tb.get("pm") in dihapus_pm or (tb.get("pf_pm") and (tb.get("pf_pm"), tb.get("pf_seg", 1)) in dihapus_pf)):
             i += 1
             continue
-        if tb and tb.get("pm") in peta_pm:
-            blk = peta_pm[tb["pm"]]
+        blk = None
+        if tb:
+            if tb.get("pm") in peta_pm:
+                blk = peta_pm[tb["pm"]]
+            elif tb.get("pf_pm") and (tb.get("pf_pm"), tb.get("pf_seg", 1)) in peta_pf:
+                blk = peta_pf[(tb["pf_pm"], tb.get("pf_seg", 1))]
+        if tb and blk:
             prev_break = _break_sebelum_out(out)
             j_next = i + 1
             while j_next < len(baris) and not baris[j_next].strip():
@@ -2445,7 +2707,7 @@ def render_body(body_lama, dok, multi_seg_ids=None):
                     j_next += 1
             ml_next = (
                 _RE_LANJUTAN.match(baris[j_next])
-                if (j_next < len(baris) and not _RE_LANJUTAN_PM.match(baris[j_next]))
+                if (j_next < len(baris) and not (_RE_LANJUTAN_PM.match(baris[j_next]) or _RE_LANJUTAN_PF.match(baris[j_next])))
                 else None
             )
             if ml_next:
@@ -2728,10 +2990,14 @@ def _segmen_peta(mulai, akhir, penuh, lebar, atas_hal=None, bawah_hal=None, rint
         obs = list(rintangan_kol.get((h, 0), [])) + list(rintangan_kol.get((h, k), []))
         sub = _kurangi_rintangan(ya, yb, obs)
         if not sub:
-            hasil.append((h, k, ya, max(11.0, yb - ya)))
+            if not obs:
+                hasil.append((h, k, ya, max(11.0, yb - ya)))
         else:
             for sa, sb in sub:
                 hasil.append((h, k, sa, max(10.0, sb - sa)))
+    if not hasil and mentah:
+        h, k, ya, yb = mentah[0]
+        hasil.append((h, k, ya, max(11.0, yb - ya)))
     return hasil
 
 
@@ -2818,148 +3084,237 @@ def _simpan_peta_tata_letak(workdir, pos, halaman=None):
                 entry["freeze_y"] = round(fy, 3)
             peta.append(entry)
 
-    # Indeks penanda awal/akhir fragmen #pf/#pe dari Typst
-    frag_awal_by_idx = {}
-    frag_akhir_by_idx = {}
-    frag_akhir_pm = {}
-    for k_pos, v_pos in pos.items():
-        ma = re.fullmatch(r"frag-awal-(\d+)-(\d+)", k_pos)
-        if ma:
-            frag_awal_by_idx.setdefault(int(ma.group(1)), {})[int(ma.group(2))] = v_pos
-        mf = re.fullmatch(r"frag-akhir-(\d+)-(\d+)", k_pos)
-        if mf:
-            pm_i, seg_i = int(mf.group(1)), int(mf.group(2))
-            frag_akhir_pm.setdefault(pm_i, []).append(v_pos)
-            frag_akhir_by_idx.setdefault(pm_i, {})[seg_i] = v_pos
+    pdf_path_map = os.path.join(workdir, "hasil.pdf")
+    _pdf_words_cache = {}
+    _pdf_doc_map = [None]
 
-    teks_berurut = [b for b in blocks
-                    if b.get("jenis") not in ("meta", "figure", "table")
-                    and pos.get("pm-{}".format(b.get("src", {}).get("pm")))]
-    berikut_teks = {teks_berurut[i]["id"]: (teks_berurut[i + 1] if i + 1 < len(teks_berurut) else None)
-                    for i in range(len(teks_berurut))}
+    def _seg_punya_baris_pdf(h_p, kol_p, yy_p, hh_p):
+        if not os.path.isfile(pdf_path_map):
+            return True
+        if h_p not in _pdf_words_cache:
+            try:
+                if _pdf_doc_map[0] is None:
+                    try:
+                        import pymupdf as fitz  # noqa: E402
+                    except Exception:  # noqa: BLE001
+                        import fitz  # noqa: E402
+                    _pdf_doc_map[0] = fitz.open(pdf_path_map)
+                doc_m = _pdf_doc_map[0]
+                if 1 <= h_p <= len(doc_m):
+                    _pdf_words_cache[h_p] = [(w[0], w[1], w[3]) for w in doc_m[h_p - 1].get_text("words")]
+                else:
+                    _pdf_words_cache[h_p] = []
+            except Exception:  # noqa: BLE001
+                return True
+        words_h = _pdf_words_cache.get(h_p) or []
+        x0_m, x0_x = (70.0, 295.0) if kol_p == 1 else (298.0, 525.0)
+        y_lo = float(yy_p) - 2.0
+        y_hi = min(float(yy_p) + float(hh_p) + 2.5, 765.0)
+        return any(x0_m <= w0 <= x0_x and y_lo <= w3 <= y_hi and w1 >= y_lo - 10.0 for w0, w1, w3 in words_h)
 
-    meta_ada = set()
-    for b in blocks:
-        jenis = b.get("jenis")
-        if jenis in ("figure", "table"):
-            continue
-        src = b.get("src", {})
-        bid = b.get("id")
-        label = b.get("judul") or "Blok"
-        teks = (b.get("text") or "").strip().replace("\n", " ")
+    try:
+        # Indeks penanda awal/akhir fragmen #pf/#pe dari Typst
+        frag_awal_by_idx = {}
+        frag_akhir_by_idx = {}
+        frag_akhir_pm = {}
+        for k_pos, v_pos in pos.items():
+            ma = re.fullmatch(r"frag-awal-(\d+)-(\d+)", k_pos)
+            if ma:
+                frag_awal_by_idx.setdefault(int(ma.group(1)), {})[int(ma.group(2))] = v_pos
+            mf = re.fullmatch(r"frag-akhir-(\d+)-(\d+)", k_pos)
+            if mf:
+                pm_i, seg_i = int(mf.group(1)), int(mf.group(2))
+                frag_akhir_pm.setdefault(pm_i, []).append(v_pos)
+                frag_akhir_by_idx.setdefault(pm_i, {})[seg_i] = v_pos
 
-        if jenis == "meta":
-            kunci = b.get("meta_key")
-            v = pos.get("meta-" + kunci.replace("_", "-"))
+        pf_pm_terpisah = {b["src"]["pf_pm"] for b in blocks if b.get("src", {}).get("pf_pm")}
+        teks_berurut = []
+        for b in blocks:
+            if b.get("jenis") in ("meta", "figure", "table"):
+                continue
+            b_src = b.get("src", {})
+            if b_src.get("pf_pm"):
+                v_tb = frag_awal_by_idx.get(b_src["pf_pm"], {}).get(b_src.get("pf_seg") or 1)
+            else:
+                v_tb = pos.get("pm-{}".format(b_src.get("pm")))
+            if v_tb:
+                teks_berurut.append(b)
+        berikut_teks = {teks_berurut[i]["id"]: (teks_berurut[i + 1] if i + 1 < len(teks_berurut) else None)
+                        for i in range(len(teks_berurut))}
+
+        def _y_awal_blok(y_raw, hal_b, x_b, ve_b, jenis_b, form_b, is_pf):
+            is_in_par = (
+                bool(is_pf)
+                or jenis_b in ("reference", "quote")
+                or form_b in ("lanjutan_pf", "lanjutan_para", "lanjutan_ref")
+            )
+            if not is_in_par:
+                return y_raw
+            if ve_b is not None and ve_b[1] == hal_b and (ve_b[2] < 296) == (x_b < 296):
+                dy = ve_b[3] - y_raw
+                if dy >= -0.5 and abs(((dy % 11.0) + 5.5) % 11.0 - 5.5) < 1.5:
+                    return max(MARGIN_ATAS, y_raw - 8.8)
+            if abs(((y_raw - 111.2) % 11.0 + 5.5) % 11.0 - 5.5) < 1.5:
+                return max(MARGIN_ATAS, y_raw - 8.8)
+            return y_raw
+
+        meta_ada = set()
+        for b in blocks:
+            jenis = b.get("jenis")
+            if jenis in ("figure", "table"):
+                continue
+            src = b.get("src", {})
+            bid = b.get("id")
+            label = b.get("judul") or "Blok"
+            teks = (b.get("text") or "").strip().replace("\n", " ")
+
+            if jenis == "meta":
+                kunci = b.get("meta_key")
+                v = pos.get("meta-" + kunci.replace("_", "-"))
+                if not v:
+                    continue
+                meta_ada.add(kunci)
+                _, hal, x, y = v
+                a = pos.get("blk-akhir-m-" + kunci.replace("_", "-"))
+                akhir = (a[1], a[2], a[3]) if a else None
+                if kunci in ("judul", "penulis", "afiliasi", "sitasi"):
+                    x0, lebar = X_KIRI, LEBAR_TEKS
+                elif kunci == "abstrak":
+                    x0, lebar = X_KIRI + 150.0, 292.2
+                else:
+                    x0, lebar = X_KIRI, 130.0
+                seg = _segmen_peta((hal, x0, y), akhir, True, lebar, atas_hal, bawah_hal)
+                if not akhir and seg:
+                    seg[0] = (seg[0][0], seg[0][1], seg[0][2], 18.0)
+                for i, (h, kol, yy, hh) in enumerate(seg):
+                    peta.append({"id": bid, "type": "meta", "label": label,
+                                 "page": h, "printed_page": awal + h - 1,
+                                 "x": round(x0, 3), "y": round(yy, 3), "width": round(lebar, 3),
+                                 "height": round(max(10.0, hh), 3), "column": kol, "segment": i,
+                                 "span": "page", "text": teks[:70]})
+                continue
+
+            pf_pm = src.get("pf_pm")
+            pf_seg = src.get("pf_seg") or 1
+            pm = src.get("pm")
+            if pf_pm:
+                v = frag_awal_by_idx.get(pf_pm, {}).get(pf_seg)
+            else:
+                v = pos.get("pm-{}".format(pm))
             if not v:
                 continue
-            meta_ada.add(kunci)
             _, hal, x, y = v
-            a = pos.get("blk-akhir-m-" + kunci.replace("_", "-"))
-            akhir = (a[1], a[2], a[3]) if a else None
-            if kunci in ("judul", "penulis", "afiliasi", "sitasi"):
-                x0, lebar = X_KIRI, LEBAR_TEKS
-            elif kunci == "abstrak":
-                x0, lebar = X_KIRI + 150.0, 292.2
-            else:
-                x0, lebar = X_KIRI, 130.0
-            seg = _segmen_peta((hal, x0, y), akhir, True, lebar, atas_hal, bawah_hal)
-            if not akhir and seg:
-                seg[0] = (seg[0][0], seg[0][1], seg[0][2], 18.0)
-            for i, (h, kol, yy, hh) in enumerate(seg):
-                peta.append({"id": bid, "type": "meta", "label": label,
-                             "page": h, "printed_page": awal + h - 1,
-                             "x": round(x0, 3), "y": round(yy, 3), "width": round(lebar, 3),
-                             "height": round(max(10.0, hh), 3), "column": kol, "segment": i,
-                             "span": "page", "text": teks[:70]})
-            continue
 
-        pm = src.get("pm")
-        v = pos.get("pm-{}".format(pm))
-        if not v:
-            continue
-        _, hal, x, y = v
+            st_teks = b.get("style", {}) or {}
+            fx = angka(st_teks.get("freeze_x"), 0.0)
+            fy = angka(st_teks.get("freeze_y"), 0.0)
+            fw = angka(st_teks.get("freeze_w"), 0.0)
+            sh_teks = angka(st_teks.get("freeze_slot_h"), 0.0)
+            seg_leads = st_teks.get("seg_leadings") or {}
+            seg_shs = st_teks.get("seg_slot_hs") or {}
+            has_seg_freeze = any(abs(angka(sv)) > 0.0005 for sv in seg_leads.values()) or bool(seg_shs)
+            is_frozen = (bool(st_teks.get("frozen")) or bool(st_teks.get("unlocked_in_freeze"))
+                         or abs(fx) > 0.05 or abs(fy) > 0.05 or fw > 1.0 or sh_teks > 1.0 or has_seg_freeze)
+            lebar_teks_box = round(fw, 3) if (is_frozen and fw > 1.0) else round(LEBAR_KOLOM, 3)
 
-        st_teks = b.get("style", {}) or {}
-        fx = angka(st_teks.get("freeze_x"), 0.0)
-        fy = angka(st_teks.get("freeze_y"), 0.0)
-        fw = angka(st_teks.get("freeze_w"), 0.0)
-        sh_teks = angka(st_teks.get("freeze_slot_h"), 0.0)
-        is_frozen = bool(st_teks.get("frozen")) or bool(st_teks.get("unlocked_in_freeze")) or abs(fx) > 0.05 or abs(fy) > 0.05 or fw > 1.0 or sh_teks > 1.0
-        lebar_teks_box = round(fw, 3) if (is_frozen and fw > 1.0) else round(LEBAR_KOLOM, 3)
+            akhir = None
+            ve_teks = None
+            if pf_pm:
+                ve_teks = frag_akhir_by_idx.get(pf_pm, {}).get(pf_seg)
+                if ve_teks:
+                    akhir = (ve_teks[1], ve_teks[2], ve_teks[3] + 2.2)
+            elif pm in pf_pm_terpisah:
+                ve_teks = frag_akhir_by_idx.get(pm, {}).get(0)
+                if ve_teks:
+                    akhir = (ve_teks[1], ve_teks[2], ve_teks[3] + 2.2)
+            elif pm in frag_akhir_pm:
+                ve_teks = max(frag_akhir_pm[pm], key=lambda item: (item[1], 0 if item[2] < 290 else 1, item[3]))
+                akhir = (ve_teks[1], ve_teks[2], ve_teks[3] + 2.2)
+            if akhir is None:
+                a = pos.get("blk-akhir-{}".format(bid))
+                if a:
+                    ve_teks = a
+                    akhir = (a[1], a[2], a[3] + 2.2)
 
-        akhir = None
-        ve_teks = None
-        if pm in frag_akhir_pm:
-            ve_teks = max(frag_akhir_pm[pm], key=lambda item: (item[1], 0 if item[2] < 290 else 1, item[3]))
-            akhir = (ve_teks[1], ve_teks[2], ve_teks[3] + 2.2)
-        if akhir is None:
-            a = pos.get("blk-akhir-{}".format(bid))
-            if a:
-                ve_teks = a
-                akhir = (a[1], a[2], a[3] + 2.2)
+            y_top = _y_awal_blok(y, hal, x, ve_teks, jenis, src.get("form"), pf_pm)
 
-        if is_frozen:
-            f_awal_map = frag_awal_by_idx.get(pm, {})
-            f_akhir_map = frag_akhir_by_idx.get(pm, {})
-            if len(f_awal_map) >= 2:
-                for seg_idx in sorted(f_awal_map):
-                    a_pos = f_awal_map[seg_idx]
-                    e_pos = f_akhir_map.get(seg_idx)
-                    _, h_s, x_s, y_s = a_pos
-                    k_s = 1 if (x_s - fx) < 296 else 2
-                    x_s_box = round((X_KIRI if k_s == 1 else X_KANAN) + fx, 3)
-                    same_spot = (e_pos is not None and e_pos[1] == h_s
-                                 and ((1 if (e_pos[2] - fx) < 296 else 2) == k_s))
-                    hh = max(11.0, (e_pos[3] + 2.2) - y_s) if same_spot else 11.0
+            if is_frozen:
+                tag_id = pf_pm or pm
+                f_awal_map = frag_awal_by_idx.get(tag_id, {})
+                f_akhir_map = frag_akhir_by_idx.get(tag_id, {})
+                if not pf_pm and tag_id not in pf_pm_terpisah and len(f_awal_map) >= 2:
+                    for seg_idx in sorted(f_awal_map):
+                        a_pos = f_awal_map[seg_idx]
+                        e_pos = f_akhir_map.get(seg_idx)
+                        _, h_s, x_s, y_s = a_pos
+                        y_s = _y_awal_blok(y_s, h_s, x_s, e_pos, jenis, src.get("form"), pf_pm)
+                        k_s = 1 if (x_s - fx) < 296 else 2
+                        x_s_box = round((X_KIRI if k_s == 1 else X_KANAN) + fx, 3)
+                        same_spot = (e_pos is not None and e_pos[1] == h_s
+                                     and ((1 if (e_pos[2] - fx) < 296 else 2) == k_s))
+                        hh = max(11.0, (e_pos[3] + 2.2) - y_s) if same_spot else 11.0
+                        peta.append({"id": bid, "type": jenis, "label": label,
+                                     "pm": pm, "page": h_s, "printed_page": awal + h_s - 1,
+                                     "x": x_s_box, "y": round(y_s, 3), "width": lebar_teks_box,
+                                     "height": round(hh, 3), "column": k_s, "segment": seg_idx,
+                                     "span": "column", "text": teks[:70],
+                                     "frozen": True, "freeze_x": round(fx, 3), "freeze_y": round(fy, 3)})
+                    continue
+                k0 = 1 if (x - fx) < 296 else 2
+                x_box = round((X_KIRI if k0 == 1 else X_KANAN) + fx, 3)
+                y_box = y_top
+                if ve_teks is not None and ve_teks[1] == hal and (
+                    abs(fx) > 0.05 or abs(fy) > 0.05 or fw > 1.0 or sh_teks > 1.0 or ((ve_teks[2] - fx) < 296) == ((x - fx) < 296)
+                ):
+                    hh = max(11.0, (ve_teks[3] + 2.2) - y_box)
                     peta.append({"id": bid, "type": jenis, "label": label,
-                                 "pm": pm, "page": h_s, "printed_page": awal + h_s - 1,
-                                 "x": x_s_box, "y": round(y_s, 3), "width": lebar_teks_box,
-                                 "height": round(hh, 3), "column": k_s, "segment": seg_idx,
+                                 "pm": pm or pf_pm, "page": hal, "printed_page": awal + hal - 1,
+                                 "x": x_box, "y": round(y_box, 3), "width": lebar_teks_box,
+                                 "height": round(hh, 3), "column": k0, "segment": 0,
                                  "span": "column", "text": teks[:70],
                                  "frozen": True, "freeze_x": round(fx, 3), "freeze_y": round(fy, 3)})
-                continue
-            k0 = 1 if (x - fx) < 296 else 2
-            x_box = round((X_KIRI if k0 == 1 else X_KANAN) + fx, 3)
-            if ve_teks is not None and ve_teks[1] == hal and (
-                abs(fx) > 0.05 or abs(fy) > 0.05 or fw > 1.0 or sh_teks > 1.0 or ((ve_teks[2] - fx) < 296) == ((x - fx) < 296)
-            ):
-                hh = max(11.0, (ve_teks[3] + 2.2) - y)
-                peta.append({"id": bid, "type": jenis, "label": label,
-                             "pm": pm, "page": hal, "printed_page": awal + hal - 1,
-                             "x": x_box, "y": round(y, 3), "width": lebar_teks_box,
-                             "height": round(hh, 3), "column": k0, "segment": 0,
-                             "span": "column", "text": teks[:70],
-                             "frozen": True, "freeze_x": round(fx, 3), "freeze_y": round(fy, 3)})
-                continue
-            elif ve_teks is None and (abs(fx) > 0.05 or abs(fy) > 0.05 or fw > 1.0 or sh_teks > 1.0):
-                peta.append({"id": bid, "type": jenis, "label": label,
-                             "pm": pm, "page": hal, "printed_page": awal + hal - 1,
-                             "x": x_box, "y": round(y, 3), "width": lebar_teks_box,
-                             "height": 11.0, "column": k0, "segment": 0,
-                             "span": "column", "text": teks[:70],
-                             "frozen": True, "freeze_x": round(fx, 3), "freeze_y": round(fy, 3)})
-                continue
+                    continue
+                elif ve_teks is None and (abs(fx) > 0.05 or abs(fy) > 0.05 or fw > 1.0 or sh_teks > 1.0):
+                    peta.append({"id": bid, "type": jenis, "label": label,
+                                 "pm": pm or pf_pm, "page": hal, "printed_page": awal + hal - 1,
+                                 "x": x_box, "y": round(y_box, 3), "width": lebar_teks_box,
+                                 "height": 11.0, "column": k0, "segment": 0,
+                                 "span": "column", "text": teks[:70],
+                                 "frozen": True, "freeze_x": round(fx, 3), "freeze_y": round(fy, 3)})
+                    continue
 
-        if akhir is None:
-            nx = berikut_teks.get(bid)
-            if nx:
-                v2 = pos.get("pm-{}".format(nx.get("src", {}).get("pm")))
-                if v2:
-                    akhir = (v2[1], v2[2], v2[3])
-        seg = _segmen_peta((hal, x, y), akhir, False, LEBAR_KOLOM, atas_hal, bawah_hal, rintangan_kol)
-        for i, (h, kol, yy, hh) in enumerate(seg):
-            entry = {"id": bid, "type": jenis, "label": label,
-                     "pm": pm, "page": h, "printed_page": awal + h - 1,
-                     "x": round((X_KIRI if kol == 1 else X_KANAN) + (fx if is_frozen else 0.0), 3),
-                     "y": round(yy, 3), "width": lebar_teks_box,
-                     "height": round(hh, 3), "column": kol, "segment": i,
-                     "span": "column", "text": teks[:70]}
-            if is_frozen:
-                entry["frozen"] = True
-                entry["freeze_x"] = round(fx, 3)
-                entry["freeze_y"] = round(fy, 3)
-            peta.append(entry)
+            if akhir is None:
+                nx = berikut_teks.get(bid)
+                if nx:
+                    nx_src = nx.get("src", {})
+                    v2 = (frag_awal_by_idx.get(nx_src["pf_pm"], {}).get(nx_src.get("pf_seg") or 1)
+                          if nx_src.get("pf_pm") else pos.get("pm-{}".format(nx_src.get("pm"))))
+                    if v2:
+                        v2_y = _y_awal_blok(v2[3], v2[1], v2[2], None, nx.get("jenis"), nx_src.get("form"), nx_src.get("pf_pm"))
+                        akhir = (v2[1], v2[2], v2_y)
+            seg = _segmen_peta((hal, x, y_top), akhir, False, LEBAR_KOLOM, atas_hal, bawah_hal, rintangan_kol)
+            if len(seg) >= 2 and os.path.isfile(pdf_path_map):
+                nonempty_seg = [sg for sg in seg if _seg_punya_baris_pdf(sg[0], sg[1], sg[2], sg[3])]
+                if nonempty_seg:
+                    seg = nonempty_seg
+            for i, (h, kol, yy, hh) in enumerate(seg):
+                entry = {"id": bid, "type": jenis, "label": label,
+                         "pm": pm or pf_pm, "page": h, "printed_page": awal + h - 1,
+                         "x": round((X_KIRI if kol == 1 else X_KANAN) + (fx if is_frozen else 0.0), 3),
+                         "y": round(yy, 3), "width": lebar_teks_box,
+                         "height": round(hh, 3), "column": kol, "segment": i,
+                         "span": "column", "text": teks[:70]}
+                if is_frozen:
+                    entry["frozen"] = True
+                    entry["freeze_x"] = round(fx, 3)
+                    entry["freeze_y"] = round(fy, 3)
+                peta.append(entry)
+    finally:
+        if _pdf_doc_map[0] is not None:
+            try:
+                _pdf_doc_map[0].close()
+            except Exception:  # noqa: BLE001
+                pass
 
     # Fallback apabila ada field metadata kosong (mis. email kosong) yang tidak memancarkan label
     if halaman:
@@ -3429,9 +3784,13 @@ def aksi_update(folder, data):
     if not blok:
         return {"ok": False, "galat": "Blok %s tidak ditemukan" % bid}
     src0 = blok.get("src", {})
-    if blok.get("jenis") not in ("meta", "figure", "table") and src0.get("pm"):
-        if "#pm(%s);" % src0["pm"] not in body:
-            return {"ok": False, "galat": "Penanda blok %s tidak ada lagi di body.typ" % bid}
+    if blok.get("jenis") not in ("meta", "figure", "table"):
+        if src0.get("pf_pm"):
+            if "#pf(%s, %s);" % (src0["pf_pm"], src0.get("pf_seg") or 1) not in body:
+                return {"ok": False, "galat": "Penanda blok %s tidak ada lagi di body.typ" % bid}
+        elif src0.get("pm"):
+            if "#pm(%s);" % src0["pm"] not in body:
+                return {"ok": False, "galat": "Penanda blok %s tidak ada lagi di body.typ" % bid}
     elif blok.get("jenis") in ("figure", "table") and src0.get("nomor"):
         jenis_obj = "gambar" if blok.get("jenis") == "figure" else "tabel"
         if _baris_objek(body, jenis_obj, src0["nomor"]) is None:
@@ -3557,15 +3916,23 @@ def _baris_kolom_pdf(pdf_path, hal, kol, y_start, y_end):
     except Exception:  # noqa: BLE001
         import fitz  # noqa: E402
     x0_min, x0_max = (70.0, 295.0) if kol == 1 else (298.0, 525.0)
+    ys = float(y_start)
     y_bot_limit = min(float(y_end) + 2.5, 765.0)
+    is_baseline_y = abs(((ys - 111.2) % 11.0 + 5.5) % 11.0 - 5.5) < 1.5
     with fitz.open(pdf_path) as doc:
         if hal < 1 or hal > len(doc):
             return []
         page = doc[hal - 1]
-        words = [
-            w for w in page.get_text("words")
-            if x0_min <= w[0] <= x0_max and (float(y_start) + 4.0) <= w[3] <= y_bot_limit
-        ]
+        if is_baseline_y:
+            words = [
+                w for w in page.get_text("words")
+                if x0_min <= w[0] <= x0_max and w[3] >= ys - 1.5 and w[1] >= ys - 10.5 and w[3] <= y_bot_limit
+            ]
+        else:
+            words = [
+                w for w in page.get_text("words")
+                if x0_min <= w[0] <= x0_max and (ys + 4.0) <= w[3] <= y_bot_limit
+            ]
     rows = []
     for w in sorted(words, key=lambda t: (round(t[3], 1), t[0])):
         if rows and abs(w[3] - rows[-1][0]) < 4.0:
@@ -3575,29 +3942,31 @@ def _baris_kolom_pdf(pdf_path, hal, kol, y_start, y_end):
     return rows
 
 
-def _potong_teks_segmen_pdf(raw_isi, segs, pdf_path):
-    """Belah string Typst paragraf lintas-kolom tepat di batas tiap segmen PDF."""
+def _potong_teks_segmen_pdf_detail(raw_isi, segs, pdf_path):
+    """Belah string Typst paragraf lintas-kolom tepat di batas tiap segmen PDF; kembalikan (pieces, slot_hs)."""
     if not raw_isi or not pdf_path or not os.path.isfile(pdf_path) or len(segs) < 2:
-        return None
+        return None, None
     segs_sorted = sorted(
         segs,
-        key=lambda s: (int(s.get("page") or 0), 1 if float(s.get("x") or 0) < 296 else 2,
+        key=lambda s: (int(s.get("page") or 0), float(s.get("y") or 0) if False else 1 if float(s.get("x") or 0) < 296 else 2,
                        float(s.get("y") or 0), int(s.get("segment") or 0)),
     )
-    distinct_cols = {(int(s.get("page") or 0), 1 if float(s.get("x") or 0) < 296 else 2) for s in segs_sorted}
-    if len(distinct_cols) < 2:
-        return None
+    segs_aktif = []
+    for sg in segs_sorted:
+        hal = int(sg.get("page") or 0)
+        kol = 1 if float(sg.get("x") or 0) < 296 else 2
+        y_start = float(sg.get("y") or 0.0)
+        y_end = y_start + float(sg.get("height") or 0.0)
+        rows = _baris_kolom_pdf(pdf_path, hal, kol, y_start, y_end)
+        if rows:
+            segs_aktif.append((sg, rows))
+    if len(segs_aktif) < 2:
+        return None, None
 
     rem = raw_isi.strip()
     pieces = []
-    for seg in segs_sorted[:-1]:
-        hal = int(seg.get("page") or 0)
-        kol = 1 if float(seg.get("x") or 0) < 296 else 2
-        y_start = float(seg.get("y") or 0.0)
-        y_end = y_start + float(seg.get("height") or 0.0)
-        rows = _baris_kolom_pdf(pdf_path, hal, kol, y_start, y_end)
-        if not rows:
-            return None
+    slot_hs = []
+    for sg, rows in segs_aktif[:-1]:
         seg_txt = " ".join(" ".join(r[1]) for r in rows)
         k_len = len(_strip_typst_for_norm(seg_txt))
         last_pdf_word = _strip_typst_for_norm(rows[-1][1][-1]) if rows[-1][1] else ""
@@ -3636,33 +4005,50 @@ def _potong_teks_segmen_pdf(raw_isi, segs, pdf_path):
             bonus = -30 if (last_pdf_word and p_norm.endswith(last_pdf_word)) else 0
             cands.append((bonus + dist, dist, len(p_norm) > k_len, sa, sb))
         if not cands:
-            return None
+            return None, None
         cands.sort()
         _, _, _, sa, sb = cands[0]
         left_raw, right_raw = _imbang_kurung_typst(rem[:sa].strip(), rem[sb:].strip())
         if not left_raw or not right_raw:
-            return None
+            return None, None
         pieces.append(left_raw)
+        sg_h = float(sg.get("height") or 0.0)
+        act_h = len(rows) * 11.0
+        slot_hs.append(round(min(sg_h, act_h) if sg_h > 1.0 else act_h, 1))
         rem = right_raw
     if not rem:
-        return None
+        return None, None
+    last_sg, last_rows = segs_aktif[-1]
+    last_sg_h = float(last_sg.get("height") or 0.0)
+    last_act_h = len(last_rows) * 11.0
+    slot_hs.append(round(min(last_sg_h, last_act_h) if last_sg_h > 1.0 else last_act_h, 1))
     pieces.append(rem)
+    return pieces, slot_hs
+
+
+def _potong_teks_segmen_pdf(raw_isi, segs, pdf_path):
+    """Belah string Typst paragraf lintas-kolom tepat di batas tiap segmen PDF."""
+    pieces, _ = _potong_teks_segmen_pdf_detail(raw_isi, segs, pdf_path)
     return pieces
 
 
 def _isi_inti_render_blok(blk):
-    """Ambil teks Typst inti paragraf dari render_teks tanpa #gaya-teks/#pm/#pe/#blk-akhir."""
+    """Ambil teks Typst inti paragraf dari render_teks tanpa #gaya-teks/#referensi/#pm/#pe/#blk-akhir."""
     teks_render = _buang_penanda_akhir(render_teks(blk)).strip()
+    teks_render, _ = _lepas_linebreak_justify(teks_render)
     mg = re.match(r"^(#gaya-teks\([^)]*\)\[)", teks_render)
     if mg and teks_render.endswith("]"):
         teks_render = teks_render[mg.end():-1].strip()
-    teks_render = re.sub(r"^#pm\(\d+\);?", "", teks_render)
+    _, teks_render = _buka_bungkus_potongan_kol(teks_render)
+    teks_render = _buang_penanda_akhir(teks_render).strip()
+    teks_render, _ = _lepas_linebreak_justify(teks_render)
+    teks_render = re.sub(r"^(?:#pm\(\d+\)|#pf\(\d+,\s*\d+\));?", "", teks_render)
     teks_render = re.sub(r"\s*#pe\(\d+(?:,\s*bagian:\s*\d+)?\)\s*$", "", teks_render)
     return teks_render.strip()
 
 
 def _siapkan_seg_pieces_dok(folder, dok, peta_lama, kandidat_ids=None, hasil_pdf=None):
-    """Hitung seg_pieces untuk paragraf lintas-kolom yang digeser di mode Freeze."""
+    """Hitung seg_pieces untuk paragraf/referensi lintas-kolom yang digeser atau di-stretch per segmen di mode Freeze."""
     if not dok or not isinstance(peta_lama, dict):
         return
     pdf_path = hasil_pdf or (os.path.join(folder, "hasil.pdf") if folder else None)
@@ -3679,10 +4065,15 @@ def _siapkan_seg_pieces_dok(folder, dok, peta_lama, kandidat_ids=None, hasil_pdf
         st = b.get("style", {}) or {}
         fx = angka(st.get("freeze_x"))
         fy = angka(st.get("freeze_y"))
-        if abs(fx) <= 0.05 and abs(fy) <= 0.05:
+        seg_leads = st.get("seg_leadings") or {}
+        has_seg_stretch = any(abs(angka(sv)) > 0.0005 for sv in seg_leads.values())
+        if abs(fx) <= 0.05 and abs(fy) <= 0.05 and not has_seg_stretch:
             src.pop("seg_pieces", None)
             continue
-        if b.get("jenis") != "paragraph" or st.get("break_before", "none") != "none":
+        if b.get("jenis") not in ("paragraph", "reference", "quote") or st.get("break_before", "none") != "none":
+            src.pop("seg_pieces", None)
+            continue
+        if not has_seg_stretch and b.get("jenis") != "paragraph":
             src.pop("seg_pieces", None)
             continue
         if isinstance(src.get("seg_pieces"), list) and len(src["seg_pieces"]) >= 2:
@@ -3693,9 +4084,24 @@ def _siapkan_seg_pieces_dok(folder, dok, peta_lama, kandidat_ids=None, hasil_pdf
         if any(abs(angka(s.get("freeze_x"))) > 0.05 or abs(angka(s.get("freeze_y"))) > 0.05 for s in segs):
             continue
         raw_isi = _isi_inti_render_blok(b)
-        pieces = _potong_teks_segmen_pdf(raw_isi, segs, pdf_path)
+        pieces, slot_hs = _potong_teks_segmen_pdf_detail(raw_isi, segs, pdf_path)
         if pieces:
             src["seg_pieces"] = pieces
+            if slot_hs:
+                existing_shs = dict(st.get("seg_slot_hs") or {})
+                changed_sh = False
+                for idx_s, sh_v in enumerate(slot_hs):
+                    k_s = str(idx_s)
+                    cur_sh = angka(existing_shs.get(k_s), 0.0)
+                    # Saat seg_pieces baru pertama kali diiris dari PDF, kunci ke tinggi baris aktual
+                    # bila nilai awal klien melebihi tinggi baris (mis. segmen atas objek dengan celah).
+                    if k_s not in existing_shs or cur_sh <= 1.0 or (sh_v > 1.0 and cur_sh > sh_v + 1.0):
+                        existing_shs[k_s] = sh_v
+                        changed_sh = True
+                if changed_sh:
+                    st_baru = dict(st)
+                    st_baru["seg_slot_hs"] = existing_shs
+                    b["style"] = normal_gaya(b.get("tipe") or b.get("jenis", "paragraph"), st_baru)
 
 
 def _id_pecahan_baru(anchor_id, blocks):
@@ -3714,7 +4120,8 @@ def _id_pecahan_baru(anchor_id, blocks):
         n += 1
 
 
-def _potong_teks_baris_pdf_detail(lama, ratio, bid, peta_lama, folder):
+def _potong_teks_baris_pdf_detail(lama, ratio, bid, peta_lama, folder,
+                                   cut_page=None, cut_column=None, cut_y=None):
     """Potong teks tepat pada batas akhir baris ke-k di PDF hasil render agar Zero-Reflow.
 
     Mengembalikan ``(kiri, kanan, meta_info)`` atau ``None``.
@@ -3749,13 +4156,15 @@ def _potong_teks_baris_pdf_detail(lama, ratio, bid, peta_lama, folder):
                 by_page[hal] = build.baris_narasi_terlihat(pdf_path, hal)
             vis_x = float(s.get("x") or 76.5)
             kol = (0 if vis_x < 290 else 1) if vis_x else (int(s.get("column") or 1) - 1)
-            y_top = float(s.get("y") or 0.0) - 1.5
-            y_bot = float(s.get("y") or 0.0) + float(s.get("height") or 0.0) + 1.5
+            y_raw = float(s.get("y") or 0.0)
+            is_base_s = abs(((y_raw - 111.2) % 11.0 + 5.5) % 11.0 - 5.5) < 1.5 and s.get("type") == "reference"
+            y_top = (y_raw - 10.5) if is_base_s else (y_raw - 1.5)
+            y_bot = y_raw + float(s.get("height") or 0.0) + 2.0
             for ln in by_page[hal]:
                 if ln.get("kol") != kol:
                     continue
                 ly = ln["spans"][0]["origin"][1]
-                if y_top <= ly <= y_bot:
+                if (y_raw - 1.5 <= ly <= y_bot) if is_base_s else (y_top <= ly <= y_bot):
                     sig = (hal, kol, round(ly, 2))
                     if sig in seen:
                         continue
@@ -3763,7 +4172,6 @@ def _potong_teks_baris_pdf_detail(lama, ratio, bid, peta_lama, folder):
                     txt = "".join(sp.get("text", "") for sp in ln.get("spans", [])).strip()
                     if not txt:
                         continue
-                    # Cegah garis blok di bawahnya ikut terbawa bila kotak lama punya padding bawah berlebih
                     t_norm_len = len(_norm_ws(txt))
                     if pdf_lines and cum_norm_len >= lama_norm_len - 2 and (cum_norm_len + t_norm_len) > lama_norm_len + 8:
                         break
@@ -3773,7 +4181,29 @@ def _potong_teks_baris_pdf_detail(lama, ratio, bid, peta_lama, folder):
         return None
     if len(pdf_lines) < 2:
         return None
-    k = max(1, min(len(pdf_lines) - 1, int(round(len(pdf_lines) * ratio))))
+    k = None
+    if cut_page is not None and cut_y is not None:
+        try:
+            cp = int(cut_page)
+            cy = float(cut_y)
+            ck = (int(cut_column) - 1) if cut_column is not None and int(cut_column) in (1, 2) else None
+            best_idx = None
+            best_d = 9999.0
+            for idx_ln, (h_i, k_i, ly_i, _) in enumerate(pdf_lines[:-1], 1):
+                if h_i != cp:
+                    continue
+                if ck is not None and k_i != ck:
+                    continue
+                d = abs((ly_i + 2.2) - cy)
+                if d < best_d:
+                    best_d = d
+                    best_idx = idx_ln
+            if best_idx is not None and best_d <= 8.0:
+                k = best_idx
+        except (TypeError, ValueError):
+            k = None
+    if k is None:
+        k = max(1, min(len(pdf_lines) - 1, int(round(len(pdf_lines) * ratio))))
 
     k_len = len(_norm_ws("".join(item[3] for item in pdf_lines[:k])))
     last_pdf_word = _norm_ws(pdf_lines[k - 1][3].split()[-1]) if pdf_lines[k - 1][3].split() else ""
@@ -3862,8 +4292,10 @@ def _pecah_blok_memori(dok, item, peta_lama=None, folder=None):
         potongan_pdf = None
         if ratio is not None:
             ratio = max(0.01, min(0.99, ratio))
-            if is_frozen:
-                potongan_pdf = _potong_teks_baris_pdf_detail(lama, ratio, bid, peta_lama, folder)
+            potongan_pdf = _potong_teks_baris_pdf_detail(
+                lama, ratio, bid, peta_lama, folder,
+                cut_page=item.get("cut_page"), cut_column=item.get("cut_column"), cut_y=item.get("cut_y"),
+            )
         if potongan_pdf:
             kiri, kanan, potongan_meta = potongan_pdf
         else:
@@ -3913,6 +4345,20 @@ def _pecah_blok_memori(dok, item, peta_lama=None, folder=None):
         form_baru = "paragraph"
         prefix_baru = ""
         level_baru = None
+    elif anchor.get("jenis") == "reference":
+        jenis_baru = "reference"
+        tipe_baru = "reference"
+        judul_baru = anchor.get("judul") or "Referensi"
+        form_baru = "lanjutan_ref"
+        prefix_baru = "#lanjutan-ref["
+        level_baru = None
+    elif src_anchor.get("pf_pm"):
+        jenis_baru = "paragraph"
+        tipe_baru = "paragraph"
+        judul_baru = anchor.get("judul") or "Paragraf"
+        form_baru = "lanjutan_para"
+        prefix_baru = "#lanjutan["
+        level_baru = None
     else:
         jenis_baru = anchor.get("jenis", "paragraph")
         tipe_baru = anchor.get("tipe") or _tipe_teks(jenis_baru)
@@ -3929,6 +4375,11 @@ def _pecah_blok_memori(dok, item, peta_lama=None, folder=None):
     src_anchor.pop("seg_pieces", None)
     st_anchor = dict(st_lama)
     st_anchor["spacing_below"] = 0.0
+    st_anchor["seg_leadings"] = {}
+    st_anchor["seg_slot_hs"] = {}
+    st_anchor["freeze_slot_h"] = 0.0
+    if anchor.get("jenis") in ("paragraph", "reference", "list_item", "labeled_paragraph", "quote"):
+        st_anchor["justify_last"] = True
     if is_frozen:
         st_anchor["frozen"] = True
         st_anchor["unlocked_in_freeze"] = False
@@ -3939,17 +4390,20 @@ def _pecah_blok_memori(dok, item, peta_lama=None, folder=None):
     st_baru = dict(st_lama)
     st_baru["spacing_above"] = 0.0
     st_baru["keep_with_next"] = False
+    st_baru["seg_leadings"] = {}
+    st_baru["seg_slot_hs"] = {}
+    st_baru["freeze_slot_h"] = 0.0
     use_colbreak = bool(item.get("colbreak", False))
     if use_colbreak:
         st_baru["break_before"] = "column"
         st_baru["freeze_x"] = 0.0
         st_baru["freeze_y"] = 0.0
-        st_baru["no_indent"] = False
+        st_baru["no_indent"] = bool(anchor.get("jenis") == "reference" or src_anchor.get("pf_pm"))
     else:
         st_baru["break_before"] = "none"
         st_baru["freeze_x"] = fx_base if is_frozen else st_lama.get("freeze_x", 0.0)
         st_baru["freeze_y"] = fy_base if is_frozen else st_lama.get("freeze_y", 0.0)
-        st_baru["no_indent"] = bool(is_frozen)
+        st_baru["no_indent"] = bool(is_frozen or anchor.get("jenis") in ("paragraph", "reference", "quote"))
     if is_frozen:
         st_baru["frozen"] = True
         st_baru["unlocked_in_freeze"] = False
@@ -4080,7 +4534,8 @@ def _kalibrasi_pecah_beku(folder, body, dok, hasil_split, multi_seg_ids, body_pr
             m1, m2 = split_moved_flags.get(sp.get("source_id"), (False, False))
             if m1 and m2:
                 continue
-            b1_pm = (b1.get("src") or {}).get("pm")
+            b1_src = b1.get("src") or {}
+            b1_pm = b1_src.get("pm")
             b2_pm = (b2.get("src") or {}).get("pm")
             opm = sp.get("orig_pm")
             fa0 = pos_sebelum.get("frag-akhir-%s-0" % opm) if opm else None
@@ -4089,7 +4544,12 @@ def _kalibrasi_pecah_beku(folder, body, dok, hasil_split, multi_seg_ids, body_pr
             base_t2 = angka(b2.get("style", {}).get("tracking"), 0.0)
 
             # 1) Kalibrasi blok pertama b1 agar berakhir tepat di baris ke-k
-            fa1 = pos_cur.get("frag-akhir-%s-0" % b1_pm) if b1_pm else None
+            if b1_pm:
+                fa1 = pos_cur.get("frag-akhir-%s-0" % b1_pm)
+            elif b1_src.get("pf_pm"):
+                fa1 = pos_cur.get("frag-akhir-%s-%s" % (b1_src["pf_pm"], b1_src.get("pf_seg") or 1))
+            else:
+                fa1 = None
             hal_k = pmeta.get("hal_k")
             base_k = pmeta.get("base_k")
             if not m1 and fa1 and hal_k is not None and base_k is not None:
@@ -4244,6 +4704,7 @@ def aksi_delete(folder, data):
         return k
     # baris sudah terhapus dari body; bersihkan daftar agar tidak menumpuk
     dok.pop("dihapus_pm", None)
+    dok.pop("dihapus_pf", None)
     dok.pop("dihapus_objek", None)
     simpan_dokumen(folder, dok)
     dok = muat_dokumen(folder)
@@ -4335,6 +4796,8 @@ def aksi_batch(folder, data):
         sudah.add(bid)
         if blok.get("jenis") in ("figure", "table"):
             dok.setdefault("dihapus_objek", []).append(blok.get("nomor"))
+        elif (blok.get("src") or {}).get("pf_pm"):
+            dok.setdefault("dihapus_pf", []).append([blok["src"]["pf_pm"], blok["src"].get("pf_seg") or 1])
         else:
             dok.setdefault("dihapus_pm", []).append(blok.get("src", {}).get("pm"))
         hapus.append(bid)
@@ -4354,6 +4817,7 @@ def aksi_batch(folder, data):
         return k
     # Baris sudah terhapus dari body; bersihkan penanda agar tidak menumpuk.
     dok.pop("dihapus_pm", None)
+    dok.pop("dihapus_pf", None)
     dok.pop("dihapus_objek", None)
     simpan_dokumen(folder, dok)
     dok = muat_dokumen(folder)
@@ -4455,6 +4919,8 @@ def _hapus_memori(dok, ids):
         sudah.add(bid)
         if blok.get("jenis") in ("figure", "table"):
             dok.setdefault("dihapus_objek", []).append(blok.get("nomor"))
+        elif (blok.get("src") or {}).get("pf_pm"):
+            dok.setdefault("dihapus_pf", []).append([blok["src"]["pf_pm"], blok["src"].get("pf_seg") or 1])
         else:
             dok.setdefault("dihapus_pm", []).append(blok.get("src", {}).get("pm"))
         hapus.append(bid)
@@ -4575,7 +5041,10 @@ def kunci_edit_metadata(edits, dok):
     return kunci_diubah
 
 
-_FREEZE_DEFER_KEYS = ("frozen", "unlocked_in_freeze", "freeze_x", "freeze_y")
+_FREEZE_DEFER_KEYS = (
+    "frozen", "unlocked_in_freeze", "freeze_x", "freeze_y",
+    "freeze_w", "freeze_slot_h", "leading", "tracking", "seg_leadings", "seg_slot_hs",
+)
 
 
 def _terapkan_prapindah_split_segmen(folder, body, dok, meta, multi_seg_ids, deferred_edits, hasil_split, hitung_seg):
@@ -4900,6 +5369,7 @@ def aksi_save(folder, data):
         return k
     # Bersihkan penanda hapus setelah baris benar-benar hilang dari body.
     dok.pop("dihapus_pm", None)
+    dok.pop("dihapus_pf", None)
     dok.pop("dihapus_objek", None)
     simpan_dokumen(folder, dok)
     dok = muat_dokumen(folder)

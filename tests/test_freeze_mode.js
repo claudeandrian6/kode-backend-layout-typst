@@ -305,6 +305,10 @@ function findBox(h, bid) {
   return h.documentMock.querySelectorAll('.wasm-box').find(el => el.dataset.id === bid);
 }
 
+function findBoxes(h, bid) {
+  return h.documentMock.querySelectorAll('.wasm-box').filter(el => el.dataset.id === bid);
+}
+
 (async () => {
   // 1. Freeze ON: zero fetch, zero draft edits, all non-meta locked, zero layout shift
   {
@@ -625,7 +629,7 @@ function findBox(h, bid) {
     assert.strictEqual(h.ctx.getFreezeSlotHeight('p-001', 66), 55, 'getFreezeSlotHeight must recover base 55pt from 66pt height with leading=2.75');
   }
 
-  // 12. Freeze resize handles on multi-segment paragraph without slot-h are blocked safely
+  // 12. Freeze non-vertical resize handles (e.g. 'e') on unsplit multi-segment paragraph without slot-h are blocked safely
   {
     const h = createHarness();
     const S = loadSampleWorkspace(h);
@@ -650,12 +654,108 @@ function findBox(h, bid) {
     h.windowMock.dispatch('pointerup', { clientX: 100, clientY: 520 });
 
     const multiBox = findBox(h, 'p-multi');
-    h.ctx.onBoxHandleDown({ button: 0, clientX: 290, clientY: 550 }, multiBox, 's');
-    assert.strictEqual(S.pointer, null, 'Freeze resize handle on unsplit multi-seg paragraph must be blocked');
-    assert.strictEqual(h.ctx.draftChangeCount(), 0, 'Blocked multi-seg resize must not write draft edits');
+    h.ctx.onBoxHandleDown({ button: 0, clientX: 290, clientY: 550 }, multiBox, 'e');
+    assert.strictEqual(S.pointer, null, 'Freeze horizontal resize handle on unsplit multi-seg paragraph must be blocked');
+    assert.strictEqual(h.ctx.draftChangeCount(), 0, 'Blocked multi-seg horizontal resize must not write draft edits');
   }
 
-  console.log('Freeze & Preview mode: 12 JavaScript regression scenarios passed');
+  // 13. Direct multi-segment Smart Stretch in Freeze records per-segment seg_leadings & seg_slot_hs cleanly
+  {
+    const h = createHarness();
+    const S = loadSampleWorkspace(h);
+    h.ctx.applyWorkspaceState({
+      versi: 'v1',
+      halaman: 1,
+      halaman_awal: 1,
+      blocks: [
+        { id: 'p-multi', jenis: 'paragraph', judul: 'Multi', text: 'Long multi column paragraph across columns.', style: { freeze_x: 0, freeze_y: 0 } }
+      ],
+      layout_map: {
+        halaman: 1,
+        halaman_awal: 1,
+        blocks: [
+          { id: 'p-multi', type: 'paragraph', label: 'Multi', page: 1, column: 1, span: 'column', x: 76.54, y: 500.0, width: 213.6, height: 88.0 },
+          { id: 'p-multi', type: 'paragraph', label: 'Multi', page: 1, column: 2, span: 'column', x: 305.14, y: 102.4, width: 213.6, height: 110.0 }
+        ]
+      }
+    }, false);
+    h.elementsById.get('btn-freeze-layout').dispatch('click');
+    let boxes = findBoxes(h, 'p-multi');
+    assert.strictEqual(boxes.length, 2, 'Multi-seg workspace must render 2 segment boxes');
+    // Unlock p-multi with single click
+    boxes[0].dispatch('pointerdown', { clientX: 100, clientY: 520 });
+    h.windowMock.dispatch('pointerup', { clientX: 100, clientY: 520 });
+
+    // Stretch seg 1 (col 2, height 110pt -> 10 lines / 9 gaps) down by +11pt
+    boxes = findBoxes(h, 'p-multi');
+    h.fetchCalls.length = 0;
+    boxes[1].dispatch('pointerdown', { clientX: 350, clientY: 130 });
+    h.windowMock.dispatch('pointermove', { clientX: 350, clientY: 141 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 141 });
+
+    const st1 = S.draft.edits['p-multi'].style;
+    assert(st1 && st1.seg_leadings, 'Multi-seg Smart Stretch must record seg_leadings');
+    assert.strictEqual(st1.seg_leadings['0'], 0, 'Unstretched seg 0 must retain 0 leading');
+    assert(st1.seg_leadings['1'] > 1.2 && st1.seg_leadings['1'] < 1.25, `Seg 1 +11pt stretch must set ~1.222 leading, got ${st1.seg_leadings['1']}`);
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(st1.seg_slot_hs)), { '0': 88, '1': 110 }, 'Multi-seg Smart Stretch must lock per-segment seg_slot_hs');
+    assert.strictEqual(st1.freeze_w, undefined, 'Multi-seg Smart Stretch must NOT set freeze_w');
+    assert.strictEqual(st1.freeze_slot_h, undefined, 'Multi-seg Smart Stretch must NOT set single-seg freeze_slot_h');
+    const savedSeg1Leading = st1.seg_leadings['1'];
+
+    // Now also stretch seg 0 (col 1, height 88pt -> 8 lines / 7 gaps) down by +11pt
+    boxes = findBoxes(h, 'p-multi');
+    boxes[0].dispatch('pointerdown', { clientX: 100, clientY: 520 });
+    h.windowMock.dispatch('pointermove', { clientX: 100, clientY: 531 });
+    h.windowMock.dispatch('pointerup', { clientX: 100, clientY: 531 });
+
+    const st2 = S.draft.edits['p-multi'].style;
+    assert(st2.seg_leadings['0'] > 1.55 && st2.seg_leadings['0'] < 1.6, `Seg 0 +11pt stretch must set ~1.571 leading, got ${st2.seg_leadings['0']}`);
+    assert.strictEqual(st2.seg_leadings['1'], savedSeg1Leading, 'Stretching seg 0 must preserve seg 1 leading');
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(st2.seg_slot_hs)), { '0': 88, '1': 110 }, 'Stretching seg 0 must keep seg_slot_hs');
+    await h.flushAsync();
+    assert(h.fetchCalls.some(c => c.url.includes('save_workspace')), 'Multi-seg Smart Stretch must trigger auto-render');
+  }
+
+  // 14. Vertical 's' handle on multi-segment paragraph in Freeze updates seg_leadings without freeze_w
+  {
+    const h = createHarness();
+    const S = loadSampleWorkspace(h);
+    h.ctx.applyWorkspaceState({
+      versi: 'v1',
+      halaman: 1,
+      halaman_awal: 1,
+      blocks: [
+        { id: 'p-multi', jenis: 'paragraph', judul: 'Multi', text: 'Long multi column paragraph.', style: { freeze_x: 0, freeze_y: 0 } }
+      ],
+      layout_map: {
+        halaman: 1,
+        halaman_awal: 1,
+        blocks: [
+          { id: 'p-multi', type: 'paragraph', label: 'Multi', page: 1, column: 1, span: 'column', x: 76.54, y: 500.0, width: 213.6, height: 88.0 },
+          { id: 'p-multi', type: 'paragraph', label: 'Multi', page: 1, column: 2, span: 'column', x: 305.14, y: 102.4, width: 213.6, height: 110.0 }
+        ]
+      }
+    }, false);
+    h.elementsById.get('btn-freeze-layout').dispatch('click');
+    findBoxes(h, 'p-multi')[0].dispatch('pointerdown', { clientX: 100, clientY: 520 });
+    h.windowMock.dispatch('pointerup', { clientX: 100, clientY: 520 });
+
+    const boxSeg1 = findBoxes(h, 'p-multi')[1];
+    h.fetchCalls.length = 0;
+    h.ctx.onBoxHandleDown({ button: 0, clientX: 400, clientY: 212 }, boxSeg1, 's');
+    assert(S.pointer && S.pointer.mode === 'resize-text', 'Vertical s-handle must be allowed on multi-seg paragraph in Freeze');
+    h.windowMock.dispatch('pointermove', { clientX: 400, clientY: 223 });
+    h.windowMock.dispatch('pointerup', { clientX: 400, clientY: 223 });
+
+    const st = S.draft.edits['p-multi'].style;
+    assert(st.seg_leadings['1'] > 1.2, 's-handle on multi-seg seg 1 must increase seg_leadings["1"]');
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(st.seg_slot_hs)), { '0': 88, '1': 110 });
+    assert.strictEqual(st.freeze_w, undefined, 'Vertical multi-seg s-handle must NOT set freeze_w');
+    await h.flushAsync();
+    assert(h.fetchCalls.some(c => c.url.includes('save_workspace')), 'Multi-seg s-handle stretch must trigger auto-render');
+  }
+
+  console.log('Freeze & Preview mode: 14 JavaScript regression scenarios passed');
 })().catch(err => {
   console.error(err);
   process.exit(1);

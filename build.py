@@ -3378,15 +3378,23 @@ def objek_frozen_teks(teks, k):
 
 
 def _iter_blok_beku(teks):
-    """Iterasi (args_str, blok_isi) untuk setiap panggilan #beku(...)[...] dalam teks."""
-    if not teks or "#beku(" not in teks:
+    """Iterasi (args_str, blok_isi) untuk setiap panggilan #beku(...)[...] dan #beku-kol(...)[...]."""
+    if not teks or ("#beku(" not in teks and "#beku-kol(" not in teks):
         return
     idx = 0
     while True:
-        pos_beku = teks.find("#beku(", idx)
-        if pos_beku < 0:
+        p1 = teks.find("#beku(", idx)
+        p2 = teks.find("#beku-kol(", idx)
+        if p1 < 0 and p2 < 0:
             break
-        kp = pos_beku + len("#beku")
+        if p2 >= 0 and (p1 < 0 or p2 < p1):
+            pos_beku = p2
+            is_kol = True
+            kp = pos_beku + len("#beku-kol")
+        else:
+            pos_beku = p1
+            is_kol = False
+            kp = pos_beku + len("#beku")
         kedalaman = 1
         j = kp + 1
         while j < len(teks) and kedalaman > 0:
@@ -3398,36 +3406,51 @@ def _iter_blok_beku(teks):
         if kedalaman != 0:
             idx = pos_beku + 1
             continue
-        kb = teks.find("[", j)
-        if kb < 0:
+        args_str = teks[kp + 1:j - 1]
+        pos_c = j
+        while pos_c < len(teks) and teks[pos_c].isspace():
+            pos_c += 1
+        if pos_c >= len(teks) or teks[pos_c] != "[":
             idx = j
             continue
-        kedalaman = 1
-        k = kb + 1
-        while k < len(teks) and kedalaman > 0:
-            if teks[k] == "[":
-                kedalaman += 1
-            elif teks[k] == "]":
-                kedalaman -= 1
-            k += 1
-        if kedalaman == 0:
-            yield teks[kp + 1:j - 1], teks[kb + 1:k - 1]
-            idx = k
+        isi_bag = []
+        ok_blok = False
+        while pos_c < len(teks) and teks[pos_c] == "[":
+            kedalaman = 1
+            k = pos_c + 1
+            while k < len(teks) and kedalaman > 0:
+                if teks[k] == "[":
+                    kedalaman += 1
+                elif teks[k] == "]":
+                    kedalaman -= 1
+                k += 1
+            if kedalaman != 0:
+                break
+            isi_bag.append(teks[pos_c + 1:k - 1])
+            ok_blok = True
+            pos_c = k
+            if not is_kol:
+                break
+            while pos_c < len(teks) and teks[pos_c].isspace():
+                pos_c += 1
+        if ok_blok:
+            yield args_str, " ".join(isi_bag)
+            idx = pos_c
         else:
-            idx = kb + 1
+            idx = pos_beku + 1
 
 
 def pm_beku_teks(teks):
-    """Set nomor pm (int) yang dibungkus #beku(...) dalam body.typ."""
+    """Set nomor pm (int) yang dibungkus #beku(...) / #beku-kol(...) dalam body.typ."""
     hasil = set()
     for _, blok_isi in _iter_blok_beku(teks):
-        for m in re.finditer(r"#pm\((\d+)\)", blok_isi):
-            hasil.add(int(m.group(1)))
+        for m in re.finditer(r"#pm\((\d+)\)|#pf\((\d+),\s*\d+\)", blok_isi):
+            hasil.add(int(m.group(1) or m.group(2)))
     return hasil
 
 
 def pm_beku_bergeser_teks(teks):
-    """Set nomor pm (int) dalam #beku(dx, dy, ...) yang benar-benar digeser (dx != 0 atau dy != 0)."""
+    """Set nomor pm (int) dalam #beku/#beku-kol(dx, dy, ...) yang benar-benar digeser (dx != 0 atau dy != 0)."""
     hasil = set()
     for args_str, blok_isi in _iter_blok_beku(teks):
         m_xy = re.match(r"^\s*(-?[\d.]+)\s*pt\s*,\s*(-?[\d.]+)\s*pt\b", args_str)
@@ -3437,14 +3460,14 @@ def pm_beku_bergeser_teks(teks):
                     continue
             except ValueError:
                 pass
-        for m in re.finditer(r"#pm\((\d+)\)", blok_isi):
-            hasil.add(int(m.group(1)))
+        for m in re.finditer(r"#pm\((\d+)\)|#pf\((\d+),\s*\d+\)", blok_isi):
+            hasil.add(int(m.group(1) or m.group(2)))
     return hasil
 
 
 def pm_leading_teks(teks):
-    """Set nomor pm (int) dengan #set par(leading: Xpt) != 0pt dalam body.typ."""
-    if not teks or "leading:" not in teks:
+    """Set nomor pm (int) dengan leading != 0pt (#set par atau #beku/#beku-kol freeze-leading) dalam body.typ."""
+    if not teks or ("leading:" not in teks and "leadings:" not in teks):
         return set()
     hasil = set()
     for line in teks.splitlines():
@@ -3459,37 +3482,90 @@ def pm_leading_teks(teks):
             continue
         if abs(val) <= 0.0005:
             continue
-        for mp in re.finditer(r"#pm\((\d+)\)", line):
-            hasil.add(int(mp.group(1)))
+        for mp in re.finditer(r"#pm\((\d+)\)|#pf\((\d+),\s*\d+\)", line):
+            hasil.add(int(mp.group(1) or mp.group(2)))
+    for args_str, blok_isi in _iter_blok_beku(teks):
+        ada_leading = False
+        m_fl = re.search(r"\bfreeze-leading\s*:\s*(-?[\d.]+)\s*pt", args_str)
+        if m_fl:
+            try:
+                if abs(float(m_fl.group(1))) > 0.0005:
+                    ada_leading = True
+            except ValueError:
+                pass
+        if not ada_leading:
+            m_fls = re.search(r"\bfreeze-leadings\s*:\s*\(([^)]*)\)", args_str)
+            if m_fls:
+                for it in m_fls.group(1).split(","):
+                    it = it.strip()
+                    if it in ("", "none", "auto"):
+                        continue
+                    try:
+                        if abs(float(it.replace("pt", "").strip())) > 0.0005:
+                            ada_leading = True
+                            break
+                    except ValueError:
+                        pass
+        if ada_leading:
+            for mp in re.finditer(r"#pm\((\d+)\)|#pf\((\d+),\s*\d+\)", blok_isi):
+                hasil.add(int(mp.group(1) or mp.group(2)))
     return hasil
 
 
 def _rentang_pm_terkecuali(pos, pm_set):
-    """Rentang [(hal, kol, y_a, y_b), ...] bagi blok #pm(n) yang diizinkan off-grid."""
+    """Rentang [(hal, kol, y_a, y_b), ...] bagi blok #pm(n)/#pf(n, k) yang diizinkan off-grid."""
     rentang = []
     if not pos or not pm_set:
         return rentang
     for n in pm_set:
         v = pos.get("pm-{}".format(n))
-        if not v:
-            continue
-        h_pm = v[1]
-        kol_pm = 0 if v[2] < 300 else 1
-        y_a = v[3] - 2.0
-        ve = pos.get("frag-akhir-{}-0".format(n))
-        if ve:
-            h_e = ve[1]
-            kol_e = 0 if ve[2] < 300 else 1
-            if (h_e, kol_e) == (h_pm, kol_pm):
-                # Di Typst nyata #pe() berada di baseline (ve[3] - v[3] > 4pt);
-                # jangan telan baris pertama paragraf berikutnya pada ve[3] + 11pt.
-                y_b = (ve[3] + 2.5) if (ve[3] - v[3] > 4.0) else (ve[3] + 13.0)
-                rentang.append((h_pm, kol_pm, y_a, y_b))
+        if v:
+            h_pm = v[1]
+            kol_pm = 0 if v[2] < 300 else 1
+            y_a = v[3] - 2.0
+            ve = pos.get("frag-akhir-{}-0".format(n))
+            if ve:
+                h_e = ve[1]
+                kol_e = 0 if ve[2] < 300 else 1
+                if (h_e, kol_e) == (h_pm, kol_pm):
+                    # Di Typst nyata #pe() berada di baseline (ve[3] - v[3] > 4pt);
+                    # jangan telan baris pertama paragraf berikutnya pada ve[3] + 11pt.
+                    y_b = (ve[3] + 2.5) if (ve[3] - v[3] > 4.0) else (ve[3] + 13.0)
+                    rentang.append((h_pm, kol_pm, y_a, y_b))
+                else:
+                    rentang.append((h_pm, kol_pm, y_a, 770.0))
+                    rentang.append((h_e, kol_e, 100.0, ve[3] + 2.5))
             else:
-                rentang.append((h_pm, kol_pm, y_a, 770.0))
-                rentang.append((h_e, kol_e, 100.0, ve[3] + 2.5))
-        else:
-            rentang.append((h_pm, kol_pm, y_a, y_a + 50.0))
+                rentang.append((h_pm, kol_pm, y_a, y_a + 50.0))
+        prefix_fa = "frag-awal-{}-".format(n)
+        k_indices = []
+        for lbl in pos:
+            if lbl.startswith(prefix_fa):
+                try:
+                    ki = int(lbl[len(prefix_fa):])
+                    if ki >= 1:
+                        k_indices.append(ki)
+                except ValueError:
+                    pass
+        for ki in sorted(k_indices):
+            fa = pos.get("frag-awal-{}-{}".format(n, ki))
+            if not fa:
+                continue
+            h_a = fa[1]
+            kol_a = 0 if fa[2] < 300 else 1
+            y_fa = fa[3] - 2.0
+            fe = pos.get("frag-akhir-{}-{}".format(n, ki))
+            if fe:
+                h_e = fe[1]
+                kol_e = 0 if fe[2] < 300 else 1
+                if (h_e, kol_e) == (h_a, kol_a):
+                    y_fe = (fe[3] + 2.5) if (fe[3] - fa[3] > 4.0) else (fe[3] + 13.0)
+                    rentang.append((h_a, kol_a, y_fa, y_fe))
+                else:
+                    rentang.append((h_a, kol_a, y_fa, 770.0))
+                    rentang.append((h_e, kol_e, 100.0, fe[3] + 2.5))
+            else:
+                rentang.append((h_a, kol_a, y_fa, y_fa + 50.0))
     return rentang
 
 

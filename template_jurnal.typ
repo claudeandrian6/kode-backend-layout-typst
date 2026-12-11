@@ -420,27 +420,43 @@
     } else {
       ekstrak.inti
     }
-    let body-beku = layout(uk => context {
-      let w-box = if freeze-w != auto { freeze-w } else { uk.width }
+    let body-beku = if slot-h != auto {
+      let w-box = if freeze-w != auto { freeze-w } else { 100% }
       let inner = _tanpa-injeksi(konten-inti)
       let inner = if freeze-tracking != auto { { set text(tracking: freeze-tracking); inner } } else { inner }
       let inner = if freeze-leading != auto { { set par(leading: freeze-leading); inner } } else { inner }
       let kontainer = block(width: w-box, above: 0pt, below: 0pt, inner)
-      let sz = measure(kontainer)
-      let h-slot = if slot-h != auto { slot-h } else { sz.height }
-      block(width: 100%, height: h-slot, above: 0pt, below: 0pt, breakable: false,
+      block(width: 100%, height: slot-h, above: 0pt, below: 0pt, breakable: false,
         place(top + left, dx: dx, dy: dy, kontainer))
-    })
+    } else {
+      layout(uk => context {
+        let w-box = if freeze-w != auto { freeze-w } else { uk.width }
+        let inner = _tanpa-injeksi(konten-inti)
+        let inner = if freeze-tracking != auto { { set text(tracking: freeze-tracking); inner } } else { inner }
+        let inner = if freeze-leading != auto { { set par(leading: freeze-leading); inner } } else { inner }
+        let kontainer = block(width: w-box, above: 0pt, below: 0pt, inner)
+        let sz = measure(kontainer)
+        block(width: 100%, height: sz.height, above: 0pt, below: 0pt, breakable: false,
+          place(top + left, dx: dx, dy: dy, kontainer))
+      })
+    }
     for pv in ekstrak.pre { pv }
     body-beku
     for pv in ekstrak.post { pv }
   }
 }
 
-#let beku-kol(dx, dy, tanpa-inden: false, ..bagian) = {
+#let beku-kol(dx, dy, tanpa-inden: false, slot-hs: none, freeze-leadings: none,
+  pisahkan-kolom: true, ..bagian) = {
   for (i, item) in bagian.pos().enumerate() {
-    if i > 0 { colbreak(weak: true) }
-    beku(dx, dy, item, tanpa-inden: if i == 0 { tanpa-inden } else { true })
+    if i > 0 and pisahkan-kolom { colbreak(weak: true) }
+    let sh = if type(slot-hs) == array and i < slot-hs.len() and slot-hs.at(i) != none { slot-hs.at(i) } else { auto }
+    let fl = if type(freeze-leadings) == array and i < freeze-leadings.len() and freeze-leadings.at(i) != none { freeze-leadings.at(i) } else { auto }
+    let fl-arg = if fl != auto and fl != 0pt { fl } else { auto }
+    beku(dx, dy, item,
+      tanpa-inden: if i == 0 { tanpa-inden } else { true },
+      slot-h: sh,
+      freeze-leading: fl-arg)
   }
 }
 
