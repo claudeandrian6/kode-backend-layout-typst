@@ -1134,8 +1134,10 @@ def parse_body(body):
             except ValueError:
                 jml_kol = 0
             penuh_mentah = panggil["args"].get("penuh")
-            penuh_tb = (penuh_mentah.strip() == "true") if penuh_mentah is not None \
-                else (jml_kol > 3 or panggil["fungsi"] == "tabel-panjang")
+            if penuh_mentah is not None and penuh_mentah.strip() != "auto":
+                penuh_tb = penuh_mentah.strip() == "true"
+            else:
+                penuh_tb = jml_kol > 3 or panggil["fungsi"] == "tabel-panjang"
             blok.append({"jenis": "table", "panggil": panggil, "table_body": isi_tabel,
                          "nomor": int(panggil["args"].get("nomor", "0") or 0),
                          "caption_raw": lepas_kurung(panggil["args"].get("isi", "[]")),
@@ -1155,12 +1157,16 @@ def parse_body(body):
                     panggil["urutan"].append(k)
                 else:
                     panggil["path"] = v
+            penuh_gb_raw = panggil["args"].get("penuh")
+            if penuh_gb_raw is not None and penuh_gb_raw.strip() != "auto":
+                penuh_gb = penuh_gb_raw.strip() == "true"
+            else:
+                penuh_gb = angka(panggil["args"].get("lebar-word", "0pt").replace("pt", "")) > LEBAR_KOLOM * 1.25
             blok.append({"jenis": "figure", "panggil": panggil,
                          "nomor": int(panggil["args"].get("nomor", "0") or 0),
                          "caption_raw": lepas_kurung(panggil["args"].get("isi", "[]")),
                          "label_raw": lepas_kurung(panggil["args"].get("label", "[]")),
-                         "penuh": panggil["args"].get("penuh", "false").strip() == "true"
-                         or angka(panggil["args"].get("lebar-word", "0pt").replace("pt", "")) > LEBAR_KOLOM * 1.25})
+                         "penuh": penuh_gb})
             i += 1
             continue
         # lanjutan hasil ratakan_kolom: gabung ke blok teks sebelumnya (bukan #lanjutan[#pm(N);...] atau #lanjutan[#pf(N, k);...])
@@ -1853,6 +1859,18 @@ def muat_dokumen(folder, tulis=True):
                         b["text"] = teks_meta
                         b["content"] = teks_meta
                         berubah_cache = True
+        for b in blok:
+            if b.get("jenis") in ("figure", "table"):
+                penuh_arg = ((b.get("src") or {}).get("args") or {}).get("penuh")
+                if isinstance(penuh_arg, str) and penuh_arg.strip() in ("true", "false"):
+                    exp_penuh = penuh_arg.strip() == "true"
+                    exp_span = "page" if exp_penuh else "column"
+                    st_b = dict(b.get("style") or {})
+                    if bool(b.get("penuh")) != exp_penuh or st_b.get("span") != exp_span:
+                        b["penuh"] = exp_penuh
+                        st_b["span"] = exp_span
+                        b["style"] = st_b
+                        berubah_cache = True
         if lama.get("ui_text_versi") != UI_TEXT_VERSI:
             _segarkan_teks_ui_dok(lama)
             berubah_cache = True
@@ -2526,11 +2544,15 @@ def _auto_slot_h_beku(blok, st_lama, peta_lama, hitung_seg):
     blok["style"] = normal_gaya(blok.get("jenis", "paragraph"), st_baru)
 
 
-def _batas_bawah_kolom_seg(hal, kol, y_bawah_cur, ob_segs_hal, kaki_map):
+JARAK_ATAS_OBJEK = 11.0
+
+
+def _batas_bawah_kolom_seg(hal, kol, y_bawah_cur, ob_segs_hal, kaki_map, kembalikan_jenis=False):
     """Hitung batas Y terbawah yang aman (footer & objek di bawahnya) untuk segmen pada (hal, kol)."""
     raw_kaki = angka((kaki_map or {}).get(str(int(hal)), (kaki_map or {}).get(int(hal))), 0.0)
     baris_kaki = clamp(raw_kaki, -2.0, 2.0)
     batas = BAWAH_KOLOM - (baris_kaki * 11.0)
+    kena_objek = False
     for ob in ob_segs_hal or ():
         ob_span = ob.get("span")
         ob_col = int(ob.get("column") or 0)
@@ -2538,7 +2560,12 @@ def _batas_bawah_kolom_seg(hal, kol, y_bawah_cur, ob_segs_hal, kaki_map):
             continue
         ob_y = angka(ob.get("y"), 0.0)
         if ob_y >= y_bawah_cur - 2.0:
-            batas = min(batas, ob_y - 2.0)
+            cand = ob_y - JARAK_ATAS_OBJEK
+            if cand < batas:
+                batas = cand
+                kena_objek = True
+    if kembalikan_jenis:
+        return round(batas, 3), kena_objek
     return round(batas, 3)
 
 
@@ -2565,11 +2592,9 @@ def _batasi_stretch_batas_halaman(dok, peta_ref, body_txt, edited_ids, pdf_path=
     pdf_doc_ref = [None]
     pdf_words_ref = {}
 
-    def _tinggi_pdf_efektif(hal, kol, y_eff, h_base, batas):
+    def _kata_pdf(hal):
         if not pdf_path or not os.path.isfile(pdf_path):
-            return h_base
-        if (y_eff + h_base) < (batas - 3.5):
-            return h_base
+            return []
         if hal not in pdf_words_ref:
             try:
                 if pdf_doc_ref[0] is None:
@@ -2585,7 +2610,26 @@ def _batasi_stretch_batas_halaman(dok, peta_ref, body_txt, edited_ids, pdf_path=
                     pdf_words_ref[hal] = []
             except Exception:  # noqa: BLE001
                 pdf_words_ref[hal] = []
-        words_h = pdf_words_ref.get(hal) or []
+        return pdf_words_ref.get(hal) or []
+
+    def _atas_pdf_efektif(hal, kol, y_eff, h_seg):
+        words_h = _kata_pdf(hal)
+        if not words_h:
+            return y_eff
+        x0_m, x0_x = (70.0, 295.0) if int(kol) == 1 else (298.0, 525.0)
+        y_lo = float(y_eff) - 2.0
+        y_hi = float(y_eff) + float(h_seg) + 2.5
+        w1s = [w1 for w0, w1, w3 in words_h if x0_m <= w0 <= x0_x and w1 >= y_lo and w3 <= y_hi]
+        if w1s and min(w1s) > float(y_eff) + 3.5:
+            return round(min(w1s), 3)
+        return y_eff
+
+    def _tinggi_pdf_efektif(hal, kol, y_eff, h_base, batas):
+        if not pdf_path or not os.path.isfile(pdf_path):
+            return h_base
+        if (y_eff + h_base) < (batas - 3.5):
+            return h_base
+        words_h = _kata_pdf(hal)
         x0_m, x0_x = (70.0, 295.0) if int(kol) == 1 else (298.0, 525.0)
         y_lo = float(y_eff) - 2.0
         y_hi = min(float(y_eff) + float(h_base) + 2.5, float(batas) + 2.5)
@@ -2643,18 +2687,25 @@ def _batasi_stretch_batas_halaman(dok, peta_ref, body_txt, edited_ids, pdf_path=
                     hal = int(sg.get("page") or 1)
                     kol = int(sg.get("column") or (1 if angka(sg.get("x"), 0.0) < 296 else 2))
                     y_eff = angka(sg.get("y"), 0.0)
+                    sg_h = max(11.0, angka(sg.get("height"), 11.0))
                     h_base = angka(seg_shs.get(ks, seg_shs.get(idx_s)), 0.0)
                     if h_base <= 1.0:
-                        h_base = max(11.0, angka(sg.get("height"), 11.0))
-                    batas = _batas_bawah_kolom_seg(hal, kol, y_eff + h_base, ob_by_hal.get(hal), kaki_map)
+                        h_base = sg_h
+                    if abs(fx) <= 0.05 and abs(fy) <= 0.05 and h_base < sg_h - 3.5:
+                        y_top_pdf = _atas_pdf_efektif(hal, kol, y_eff, sg_h)
+                        if y_top_pdf > y_eff + 3.5:
+                            y_eff = y_top_pdf
+                        elif (not pdf_path or not os.path.isfile(pdf_path)) and idx_s > 0 and idx_s == len(segs_b) - 1:
+                            y_eff = round(y_eff + sg_h - h_base, 3)
+                    batas, kena_objek = _batas_bawah_kolom_seg(hal, kol, y_eff + h_base, ob_by_hal.get(hal), kaki_map, kembalikan_jenis=True)
                     if abs(fx) <= 0.05 and abs(fy) <= 0.05:
                         h_trim = _tinggi_pdf_efektif(hal, kol, y_eff, h_base, batas)
                         if h_trim < h_base - 3.5:
                             h_base = h_trim
-                            batas = _batas_bawah_kolom_seg(hal, kol, y_eff + h_base, ob_by_hal.get(hal), kaki_map)
+                            batas, kena_objek = _batas_bawah_kolom_seg(hal, kol, y_eff + h_base, ob_by_hal.get(hal), kaki_map, kembalikan_jenis=True)
                     n_lines = max(1, int(round(h_base / 11.0)))
                     raw_ruang = batas - (y_eff + h_base)
-                    ruang = (raw_ruang + 1.0) if raw_ruang >= 3.0 else max(0.0, raw_ruang)
+                    ruang = (raw_ruang + 1.0) if (not kena_objek and raw_ruang >= 3.0) else max(0.0, raw_ruang)
                     max_lead = round(ruang / (n_lines - 1), 3) if n_lines >= 2 else 0.0
                     if cur_l > max_lead + 0.001:
                         leads_baru[ks if ks in leads_baru else idx_s] = 0.0 if max_lead <= 0.005 else max_lead
@@ -2667,15 +2718,15 @@ def _batasi_stretch_batas_halaman(dok, peta_ref, body_txt, edited_ids, pdf_path=
                 kol = int(sg.get("column") or (1 if angka(sg.get("x"), 0.0) < 296 else 2))
                 y_eff = angka(sg.get("y"), 0.0) + (fy - angka(sg.get("freeze_y"), 0.0))
                 h_base = slot_h if slot_h > 1.0 else max(11.0, angka(sg.get("height"), 11.0))
-                batas = _batas_bawah_kolom_seg(hal, kol, y_eff + h_base, ob_by_hal.get(hal), kaki_map)
+                batas, kena_objek = _batas_bawah_kolom_seg(hal, kol, y_eff + h_base, ob_by_hal.get(hal), kaki_map, kembalikan_jenis=True)
                 if abs(fx) <= 0.05 and abs(fy) <= 0.05:
                     h_trim = _tinggi_pdf_efektif(hal, kol, y_eff, h_base, batas)
                     if h_trim < h_base - 3.5:
                         h_base = h_trim
-                        batas = _batas_bawah_kolom_seg(hal, kol, y_eff + h_base, ob_by_hal.get(hal), kaki_map)
+                        batas, kena_objek = _batas_bawah_kolom_seg(hal, kol, y_eff + h_base, ob_by_hal.get(hal), kaki_map, kembalikan_jenis=True)
                 n_lines = max(1, int(round(h_base / 11.0)))
                 raw_ruang = batas - (y_eff + h_base)
-                ruang = (raw_ruang + 1.0) if raw_ruang >= 3.0 else max(0.0, raw_ruang)
+                ruang = (raw_ruang + 1.0) if (not kena_objek and raw_ruang >= 3.0) else max(0.0, raw_ruang)
                 max_lead = round(ruang / (n_lines - 1), 3) if n_lines >= 2 else 0.0
                 if lead > max_lead + 0.001:
                     st_baru["leading"] = 0.0 if max_lead <= 0.005 else max_lead
@@ -3428,6 +3479,21 @@ def _simpan_peta_tata_letak(workdir, pos, halaman=None, pdf_path=None):
         y_hi = min(float(yy_p) + float(hh_p) + 2.5, 765.0)
         return any(x0_m <= w0 <= x0_x and y_lo <= w3 <= y_hi and w1 >= y_lo - 10.0 for w0, w1, w3 in words_h)
 
+    def _pangkas_atas_seg_pdf(h_p, kol_p, yy_p, hh_p):
+        if not os.path.isfile(pdf_path_map):
+            return yy_p, hh_p
+        words_h = _muat_kata_pdf(h_p)
+        if not words_h:
+            return yy_p, hh_p
+        x0_m, x0_x = (70.0, 295.0) if kol_p == 1 else (298.0, 525.0)
+        y_lo = float(yy_p) - 2.0
+        y_hi = float(yy_p) + float(hh_p) + 2.5
+        w1s = [w1 for w0, w1, w3 in words_h if x0_m <= w0 <= x0_x and w1 >= y_lo and w3 <= y_hi]
+        if w1s and min(w1s) > float(yy_p) + 3.5:
+            new_y = round(min(w1s), 3)
+            return new_y, max(11.0, round((float(yy_p) + float(hh_p)) - new_y, 3))
+        return yy_p, hh_p
+
     def _pangkas_bawah_seg_pdf(h_p, kol_p, yy_p, hh_p):
         if not os.path.isfile(pdf_path_map):
             return hh_p
@@ -3631,6 +3697,8 @@ def _simpan_peta_tata_letak(workdir, pos, halaman=None, pdf_path=None):
             if os.path.isfile(pdf_path_map) and seg:
                 trimmed_seg = []
                 for idx_sg, (h, kol, yy, hh) in enumerate(seg):
+                    if idx_sg > 0:
+                        yy, hh = _pangkas_atas_seg_pdf(h, kol, yy, hh)
                     if idx_sg < len(seg) - 1 or yy + hh >= bawah_hal.get(h, BAWAH_KOLOM) - 1.0:
                         hh = _pangkas_bawah_seg_pdf(h, kol, yy, hh)
                     trimmed_seg.append((h, kol, yy, hh))
@@ -4008,8 +4076,13 @@ def ruang_kerja(folder, paksa_kompilasi=False, sertakan_qa=False, cache_saja=Fal
             perlu = True
         else:
             id_peta = {s.get("id") for s in peta_awal.get("blocks", [])}
+            span_obj = {b.get("id"): (b.get("style") or {}).get("span")
+                        for b in dok.get("blocks", []) if b.get("jenis") in ("figure", "table")}
             if any(b.get("jenis") == "meta" and b.get("id") not in id_peta
                    for b in dok.get("blocks", [])):
+                perlu = True
+            elif any(s.get("id") in span_obj and s.get("span") != span_obj[s.get("id")]
+                     for s in peta_awal.get("blocks", [])):
                 perlu = True
     if perlu:
         k = kompilasi_svg(folder)

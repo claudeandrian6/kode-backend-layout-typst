@@ -310,7 +310,8 @@ def buka_blok_pandoc(blocks):
         narasi = t == "BlockQuote" and all(
             v.get("t") in ("Para", "Plain") and len(stringify(v)) > 220
             and not re.match(r'^[\s]*[“‘\"\']', stringify(v))
-            and not only_wrapped(inlines_of(v) or [], "Emph") for v in b["c"])
+            and not only_wrapped(inlines_of(v) or [], "Emph")
+            and not is_wawancara(inlines_of(v) or []) for v in b["c"])
         if t == "BlockQuote" and (depan or referensi or narasi or any(
                 '"t": "Image"' in json.dumps(x) for x in b["c"])):
             hasil.extend(b["c"])
@@ -1031,11 +1032,148 @@ def label_panel(t):
     return bagian
 
 
+RE_KUTIP_BUKA = re.compile(r'^[“"„«]')
+RE_KUTIP_TUTUP = re.compile(r'[”"»]')
+RE_CATATAN_AWAL = re.compile(r"^(?:(?:Notes?|Source|Sources|Sumber|Catatan|Keterangan)\s*[\.:]|\*+\s*\S)", re.I)
+RE_REF_AWAL = re.compile(r"^[A-Z][A-Za-z'\-]+,\s+[A-Z]\..*\(\d{4}[a-z]?\)")
+RE_ATRIBUSI_KURUNG = re.compile(
+    r"\(\s*(?:"
+    r"(?:key\s+)?(?:informant|informan|participant|partisipan|respondent|responden|interviewee|narasumber|subject|subjek|patient|pasien|caregiver|family|keluarga|volunteer|kader|nurse|perawat|doctor|dokter|midwife|bidan|teacher|guru|student|siswa|mahasiswa|official|staff|staf)\b[^)]{0,45}"
+    r"|[A-Z]{1,3}\s*\d{1,2}[a-z]?\s*[,;:\-–—]\s*(?:interview|wawancara|informant|informan|participant|partisipan|respondent|responden|fgd|key\s+informant)\b[^)]{0,35}"
+    r")\)\s*\.?$",
+    re.I,
+)
+RE_ATRIBUSI_VERBA = re.compile(
+    r"^[\s,;:\-–—\.]*(?:"
+    r"(?:as\s+)?(?:stated|said|explained|noted|expressed|recalled|remarked|added|emphasized|reported|shared|replied|answered|told|mentioned|described|commented|observed|asserted|continued|concluded)\s+(?:by\s+)?(?:the\s+)?(?:(?:key\s+)?(?:informant|informan|participant|partisipan|respondent|responden|interviewee|narasumber|family\s+member|mother|father|nurse|doctor|midwife|official|teacher|student|patient|volunteer|staff|speaker)|[A-Z]{1,3}\d{1,2}[a-z]?\b)"
+    r"|(?:ungkap|ujar|kata|tutur|jelas|papar|tambah|sebut|tegas|sambung|jawab|cerita)\s+(?:dari\s+)?(?:(?:informan|partisipan|responden|narasumber|ibu|bapak|pasien|keluarga|perawat|dokter|bidan|guru|siswa|mahasiswa)|[A-Z]{1,3}\d{1,2}[a-z]?\b)"
+    r")",
+    re.I,
+)
+
+
+def _statistik_emph(inl, in_emph=False):
+    """Hitung (huruf_miring, total_huruf) alfanumerik secara rekursif pada inline Pandoc."""
+    e_ch, tot_ch = 0, 0
+    for x in inl or []:
+        xt = x.get("t")
+        xc = x.get("c")
+        if xt == "Str":
+            n = len(re.sub(r"[^\w]", "", xc))
+            tot_ch += n
+            if in_emph:
+                e_ch += n
+        elif xt == "Emph":
+            a, b = _statistik_emph(xc, True)
+            e_ch += a
+            tot_ch += b
+        elif xt == "Quoted" and isinstance(xc, list) and len(xc) >= 2:
+            a, b = _statistik_emph(xc[1], in_emph)
+            e_ch += a
+            tot_ch += b
+        elif xt in ("Strong", "Underline", "Strikeout", "Superscript", "Subscript", "SmallCaps") and isinstance(xc, list):
+            a, b = _statistik_emph(xc, in_emph)
+            e_ch += a
+            tot_ch += b
+        elif xt in ("Span", "Link") and isinstance(xc, list) and len(xc) >= 2:
+            a, b = _statistik_emph(xc[1], in_emph)
+            e_ch += a
+            tot_ch += b
+    return e_ch, tot_ch
+
+
+def _diawali_emph(inl, in_emph=False):
+    """True bila token isi terlihat pertama (di luar tanda kutip/spasi pembuka) berada di dalam Emph."""
+    for x in inl or []:
+        xt = x.get("t")
+        xc = x.get("c")
+        if xt in ("Space", "SoftBreak", "LineBreak"):
+            continue
+        if xt == "Str":
+            if re.fullmatch(r'[\s“”"„«»\'‘’\(\[\-–—]+', xc or ""):
+                continue
+            return in_emph
+        if xt == "Emph":
+            res = _diawali_emph(xc, True)
+            if res is not None:
+                return res
+        elif xt == "Quoted" and isinstance(xc, list) and len(xc) >= 2:
+            res = _diawali_emph(xc[1], in_emph)
+            if res is not None:
+                return res
+        elif xt in ("Strong", "Underline", "Strikeout", "Superscript", "Subscript", "SmallCaps") and isinstance(xc, list):
+            res = _diawali_emph(xc, in_emph)
+            if res is not None:
+                return res
+        elif xt in ("Span", "Link") and isinstance(xc, list) and len(xc) >= 2:
+            res = _diawali_emph(xc[1], in_emph)
+            if res is not None:
+                return res
+        else:
+            return in_emph
+    return None
+
+
+def _lepas_emph(inl):
+    """Lepas bungkus Emph secara rekursif agar #wawancara[...] bersih di Typst."""
+    out = []
+    for x in inl or []:
+        xt = x.get("t")
+        xc = x.get("c")
+        if xt == "Emph":
+            out.extend(_lepas_emph(xc))
+        elif xt == "Quoted" and isinstance(xc, list) and len(xc) >= 2:
+            out.append({"t": "Quoted", "c": [xc[0], _lepas_emph(xc[1])]})
+        elif xt in ("Strong", "Underline", "Strikeout", "Superscript", "Subscript", "SmallCaps") and isinstance(xc, list):
+            out.append({"t": xt, "c": _lepas_emph(xc)})
+        elif xt == "Span" and isinstance(xc, list) and len(xc) >= 2:
+            out.append({"t": "Span", "c": [xc[0], _lepas_emph(xc[1])]})
+        else:
+            out.append(x)
+    return out
+
+
 def is_wawancara(inl):
-    if not only_wrapped(inl, "Emph"):
-        return False
+    """Deteksi paragraf transkrip wawancara (kutipan miring + opsional atribusi informan)."""
     t = stringify(inl).strip()
-    return t[:1] in ('"', "“")
+    if not t:
+        return False
+    if is_hipotesis(t) or is_caption(t) or is_caption_lemah(t):
+        return False
+    if RE_CATATAN_AWAL.match(t) or RE_REF_AWAL.match(t):
+        return False
+    if only_wrapped(inl, "Emph") and RE_KUTIP_BUKA.match(t):
+        return True
+    ec, tc = _statistik_emph(inl)
+    if tc == 0:
+        return False
+    ratio = ec / tc
+    starts_emph = bool(_diawali_emph(inl))
+    if RE_KUTIP_BUKA.match(t) and starts_emph:
+        closes = [m.start() for m in RE_KUTIP_TUTUP.finditer(t) if m.start() > 0]
+        if closes:
+            last_q = closes[-1]
+            tail = t[last_q + 1:].strip()
+            quoted_alnum = len(re.sub(r"[^\w]", "", t[1:last_q]))
+            explicit_attr = bool(tail and (RE_ATRIBUSI_KURUNG.search(tail) or RE_ATRIBUSI_VERBA.match(tail)))
+            tail_ok = (
+                not tail
+                or (re.fullmatch(r"[\.,;:\-–—\)]+", tail) is not None)
+                or explicit_attr
+                or (len(tail) <= 75 and len(tail.split()) <= 10 and not re.search(r"[.!?]\s+[A-Z]", tail))
+            )
+            if tail_ok and quoted_alnum >= 12:
+                if ratio >= 0.65 or (ratio >= 0.45 and explicit_attr):
+                    return True
+    if starts_emph and ratio >= 0.75 and len(t) >= 60:
+        if RE_ATRIBUSI_KURUNG.search(t):
+            return True
+        closes = [m.start() for m in RE_KUTIP_TUTUP.finditer(t) if m.start() >= 20]
+        if closes:
+            tail = t[closes[-1] + 1:].strip()
+            if tail and (RE_ATRIBUSI_KURUNG.search(tail) or RE_ATRIBUSI_VERBA.match(tail)):
+                return True
+    return False
 
 
 # FIX-HIPOTESIS: deteksi paragraf hipotesis ("H1: ...", "H1. ...", "H1a: ...", "H0: ...", "Ha: ...",
@@ -1752,6 +1890,7 @@ def ubah_isi(blocks, workdir, laporan, di_tempat=False):
     blocks = pecah_judul(buka_div(blocks))
     items = []
     idx_tbl_word = 0
+    di_ref_s1 = False
     for b in blocks:
         t = b.get("t")
         if t == "Table":
@@ -1796,7 +1935,9 @@ def ubah_isi(blocks, workdir, laporan, di_tempat=False):
             lvl, inl = b["c"][0], b["c"][2]
             teks = teks_judul(inl)
             if lvl == 1 or is_header(teks):
-                items.append({"jenis": "bagian", "teks": bersih_nomor(teks).upper()})
+                teks_bag = bersih_nomor(teks).upper()
+                di_ref_s1 = teks_bag in BAGIAN_REFERENSI
+                items.append({"jenis": "bagian", "teks": teks_bag})
             else:
                 # FIX-HEADING-L4: Heading 4+ Word (sub-sub-sub bagian) dipertahankan sebagai
                 # tingkatnya sendiri agar spasi antarjudul bertingkat tidak disisipi #celah().
@@ -1815,7 +1956,9 @@ def ubah_isi(blocks, workdir, laporan, di_tempat=False):
                                and judul_bagian_akhir(bersih_nomor(x))))
                     for x, inl_it in zip(teks_item, inl_item)):
                 for x in teks_item:
-                    items.append({"jenis": "bagian", "teks": bersih_nomor(x).upper()})
+                    teks_bag = bersih_nomor(x).upper()
+                    di_ref_s1 = teks_bag in BAGIAN_REFERENSI
+                    items.append({"jenis": "bagian", "teks": teks_bag})
                 continue
             # FIX-PANEL-DAFTAR: label panel "(a) (b)" yang dibaca pandoc sebagai daftar huruf
             if t == "OrderedList" and b["c"][0][1]["t"] in ("LowerAlpha", "UpperAlpha", "LowerRoman"):
@@ -1832,25 +1975,34 @@ def ubah_isi(blocks, workdir, laporan, di_tempat=False):
         # ==========================================================
         # TAMBAHKAN 3 BARIS INI:
         # Ubah BlockQuote dari Word langsung menjadi panggilan #wawancara
+        # Ubah BlockQuote dari Word langsung menjadi panggilan #wawancara
         if t == "BlockQuote":
-            inl_q = gabung_inline_item(b["c"])
-            teks_q = stringify(inl_q).strip()
-            # FIX-KET-KUTIPAN: keterangan "Table 3. ..." yang ber-indent (dibaca pandoc sebagai
-            # kutipan) tetap keterangan
-            if is_caption(teks_q) or is_caption_lemah(teks_q):
-                items.append({"jenis": "ket", "teks": teks_q, "inl": inl_q,
-                              "lemah": not is_caption(teks_q), "blok": {"t": "Para", "c": inl_q}})
-                continue
-            if rumus_teks(teks_q):                      # FIX-RUMUS-TEKS
-                items.append({"jenis": "rumus_teks", "inl": unwrap(inl_q, "Emph")})
-                continue
-            # FIX-ACK-BLOCKQUOTE: pandoc kadang membaca judul ber-indent sebagai BlockQuote.
-            # Jika teksnya adalah judul bagian yang sah, jadikan bagian, bukan wawancara.
-            if is_header(teks_q, ketat=True) or judul_bagian_akhir(bersih_nomor(teks_q)):
-                items.append({"jenis": "bagian", "teks": bersih_nomor(teks_q).upper(), "asli": teks_q, "inl": inl_q})
-                continue
-
-            items.append({"jenis": "wawancara", "inl": inl_q})
+            anak_q = b["c"] if (len(b["c"]) > 1 and all(x.get("t") in ("Para", "Plain") for x in b["c"])) else None
+            daftar_q = [ch["c"] for ch in anak_q] if anak_q else [gabung_inline_item(b["c"])]
+            for inl_q in daftar_q:
+                teks_q = stringify(inl_q).strip()
+                if not teks_q:
+                    continue
+                # FIX-KET-KUTIPAN: keterangan "Table 3. ..." yang ber-indent (dibaca pandoc sebagai
+                # kutipan) tetap keterangan
+                if is_caption(teks_q) or is_caption_lemah(teks_q):
+                    items.append({"jenis": "ket", "teks": teks_q, "inl": inl_q,
+                                  "lemah": not is_caption(teks_q), "blok": {"t": "Para", "c": inl_q}})
+                    continue
+                if rumus_teks(teks_q):                      # FIX-RUMUS-TEKS
+                    items.append({"jenis": "rumus_teks", "inl": unwrap(inl_q, "Emph")})
+                    continue
+                # FIX-ACK-BLOCKQUOTE: pandoc kadang membaca judul ber-indent sebagai BlockQuote.
+                # Jika teksnya adalah judul bagian yang sah, jadikan bagian, bukan wawancara.
+                if is_header(teks_q, ketat=True) or judul_bagian_akhir(bersih_nomor(teks_q)):
+                    teks_bag = bersih_nomor(teks_q).upper()
+                    di_ref_s1 = teks_bag in BAGIAN_REFERENSI
+                    items.append({"jenis": "bagian", "teks": teks_bag, "asli": teks_q, "inl": inl_q})
+                    continue
+                if di_ref_s1:
+                    items.append({"jenis": "para", "inl": inl_q, "blok": {"t": "Para", "c": inl_q}})
+                    continue
+                items.append({"jenis": "wawancara", "inl": _lepas_emph(inl_q)})
             continue
         # ==========================================================
         inl = inlines_of(b)
@@ -1904,7 +2056,9 @@ def ubah_isi(blocks, workdir, laporan, di_tempat=False):
         teks_j = teks_judul(inl)                          # FIX-JUDUL-BERSIH
         if is_header(teks_j) and (only_wrapped(inl, "Strong") or teks_j == teks_j.upper()) \
                 or is_header(teks_j, ketat=True):
-            items.append({"jenis": "bagian", "teks": bersih_nomor(teks_j).upper(), "asli": teks_j, "inl": inl})
+            teks_bag = bersih_nomor(teks_j).upper()
+            di_ref_s1 = teks_bag in BAGIAN_REFERENSI
+            items.append({"jenis": "bagian", "teks": teks_bag, "asli": teks_j, "inl": inl})
             continue
         if only_wrapped(inl, "Strong") and len(teks) < 150 and not teks.endswith(".") \
                 and not is_hipotesis(teks):
@@ -1916,8 +2070,8 @@ def ubah_isi(blocks, workdir, laporan, di_tempat=False):
             items.append({"jenis": "sub" if m_sub.group(0).strip().rstrip(".").count(".") == 1 else "subsub",
                           "inl": inl})
             continue
-        if is_wawancara(inl):
-            items.append({"jenis": "wawancara", "inl": unwrap(inl, "Emph")})
+        if not di_ref_s1 and is_wawancara(inl):
+            items.append({"jenis": "wawancara", "inl": _lepas_emph(inl)})
             continue
         if only_wrapped(inl, "Emph") and len(teks) < 150 and not teks.endswith(".") \
                 and not is_hipotesis(teks):
@@ -4968,7 +5122,11 @@ def baris_tunggal(pdf, pos, teks=""):
             hasil.append(dict(jenis="widow", hal=h, kol=c, y=y0))
         (y1, b1) = run[-1]
         # FIX-JUDUL-DASAR: judul (baris tebal) sebagai baris terakhir kolom, isinya di kolom berikut
-        if b1 and i + 1 < len(region):
+        ada_beku_bawah = any(
+            rh == h and (rkol == c or rkol == -1) and (y1 - 2.0) <= ya <= (y1 + 14.0) and yb > (y1 + 4.0)
+            for rh, rkol, ya, yb in rentang_beku
+        )
+        if b1 and i + 1 < len(region) and not ada_beku_bawah:
             hasil.append(dict(jenis="judul", hal=h, kol=c, y=y1))
         # FIX-BUTIR-TUNGGAL: #butir satu baris yang terdampar di dasar kolom (y > 740).
         if len(run) == 1 and not b1 and y1 > 740 and i + 1 < len(region):
@@ -5022,7 +5180,15 @@ def baris_tunggal(pdf, pos, teks=""):
                     hasil.append(dict(jenis="judul", hal=h_j, kol=c_j, y=round(y_hdg_end, 1), pm=n))
             else:
                 bawah = [y for y, _ in run if y > y_hdg_end + 1.0]
-                if len(bawah) == 0 and not _sudah_judul(h_j, c_j, y_hdg_end):
+                ada_beku_next = (
+                    next_pm in pm_skip
+                    and any(
+                        rh == h_j and (rkol == c_j or rkol == -1)
+                        and (y_hdg_end - 2.0) <= ya <= (y_hdg_end + 14.0) and yb > (y_hdg_end + 4.0)
+                        for rh, rkol, ya, yb in rentang_beku
+                    )
+                )
+                if len(bawah) == 0 and not ada_beku_next and not _sudah_judul(h_j, c_j, y_hdg_end):
                     hasil.append(dict(jenis="judul", hal=h_j, kol=c_j, y=round(y_hdg_end, 1), pm=n))
                 elif len(bawah) == 1:
                     ve_next = pos.get("frag-akhir-{}-0".format(next_pm))

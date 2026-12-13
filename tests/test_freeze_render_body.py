@@ -756,9 +756,16 @@ class FreezeRenderBodyTest(unittest.TestCase):
         editor_blok._batasi_stretch_batas_halaman(dok, peta, "#kaki-naik(1, -11.0pt)\n", {"p-near"})
         self.assertAlmostEqual(dok["blocks"][0]["style"]["leading"], 2.5, places=3)
 
-        # An 11pt gap above a below-object (fig-004 at y=577.4 for p-above ending at 564.4 -> avail 11pt) permits leading > 0
+        # Exactly 11pt gap (fig-004 at y=575.4 for p-above ending at 564.4) leaves 0 stretch room above 11pt object clearance
+        peta_flush11 = json.loads(json.dumps(peta))
+        peta_flush11["blocks"][2]["y"] = 575.4
+        dok["blocks"][1]["style"]["leading"] = 11.0
+        editor_blok._batasi_stretch_batas_halaman(dok, peta_flush11, "", {"p-above"})
+        self.assertEqual(dok["blocks"][1]["style"]["leading"], 0.0)
+
+        # A 22pt gap (fig-004 at y=586.4 -> 11pt stretch + 11pt object clearance) permits leading == 11.0
         peta_gap = json.loads(json.dumps(peta))
-        peta_gap["blocks"][2]["y"] = 577.4
+        peta_gap["blocks"][2]["y"] = 586.4
         dok["blocks"][1]["style"]["leading"] = 11.0
         editor_blok._batasi_stretch_batas_halaman(dok, peta_gap, "", {"p-above"})
         self.assertGreater(dok["blocks"][1]["style"]["leading"], 9.0)
@@ -1189,6 +1196,152 @@ class FreezeRenderBodyTest(unittest.TestCase):
             })
             self.assertTrue(res_cb_restore.get("ok"), res_cb_restore)
             self.assertGreater(_word_x0(pdf_out, cb_marker), 98.0)
+
+    def test_parse_and_cache_preserve_explicit_penuh_false_on_wide_column_figure(self):
+        body_fig = (
+            '#import "/template_jurnal.typ": *\n\n'
+            '#kolom[\n'
+            '#pm(1);Before figure.#pe(1)\n'
+            '#gambar("/media/image1.png", lebar-word: 302.4pt, penuh: false, di-tempat: true, keputusan: "bawah", nomor: 1, label: [Figure 1.], isi: [Flowchart])\n'
+            '#gambar("/media/image2.png", lebar-word: 302.4pt, di-tempat: true, keputusan: "tempat", nomor: 2, label: [Figure 2.], isi: [Wide])\n'
+            '#pm(2);After figure.#pe(2)\n'
+            ']\n'
+        )
+        parsed = editor_blok.parse_body(body_fig)
+        blocks = editor_blok.blok_dari_parse(parsed)
+        fig1 = next(b for b in blocks if b.get("nomor") == 1)
+        fig2 = next(b for b in blocks if b.get("nomor") == 2)
+        self.assertFalse(fig1["penuh"])
+        self.assertEqual(fig1["style"]["span"], "column")
+        self.assertTrue(fig2["penuh"])
+        self.assertEqual(fig2["style"]["span"], "page")
+
+        dok = {"blocks": blocks, "dihapus_pm": [], "dihapus_objek": []}
+        p2 = next(b for b in blocks if b["src"].get("pm") == 2)
+        p2["style"]["leading"] = 0.5
+        rendered = editor_blok.render_body(body_fig, dok)
+        self.assertIn('penuh: false, keputusan: "bawah", nomor: 1, label: [Figure 1.]', rendered)
+        self.assertIn('penuh: true, keputusan: "tempat", nomor: 2, label: [Figure 2.]', rendered)
+
+        # Verify muat_dokumen self-heals stale cached dokumen.json with fig-001 penuh=True / span=page
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            (td_p / "body.typ").write_text(body_fig, encoding="utf-8")
+            (td_p / "meta.json").write_text("{}", encoding="utf-8")
+            stale_blocks = json.loads(json.dumps(blocks))
+            stale_fig1 = next(b for b in stale_blocks if b.get("nomor") == 1)
+            stale_fig1["penuh"] = True
+            stale_fig1["style"]["span"] = "page"
+            editor_blok.tulis_json(str(td_p / editor_blok.NAMA_DOKUMEN), {
+                "versi": 3,
+                "ui_text_versi": editor_blok.UI_TEXT_VERSI,
+                "body_hash": editor_blok.hash_teks(body_fig),
+                "blocks": stale_blocks,
+            })
+            healed = editor_blok.muat_dokumen(str(td_p), tulis=True)
+            healed_fig1 = next(b for b in healed["blocks"] if b.get("nomor") == 1)
+            self.assertFalse(healed_fig1["penuh"])
+            self.assertEqual(healed_fig1["style"]["span"], "column")
+
+    def test_batasi_stretch_enforces_exact_11pt_object_clearance_640_geometry(self):
+        dok = {
+            "blocks": [
+                {
+                    "id": "p-017",
+                    "jenis": "paragraph",
+                    "tipe": "paragraph",
+                    "style": editor_blok.normal_gaya("paragraph", {
+                        "unlocked_in_freeze": True, "freeze_slot_h": 209.0, "leading": 1.222,
+                    }),
+                },
+                {
+                    "id": "p-019",
+                    "jenis": "paragraph",
+                    "tipe": "paragraph",
+                    "style": editor_blok.normal_gaya("paragraph", {
+                        "unlocked_in_freeze": True,
+                        "seg_slot_hs": {"0": 77.4, "1": 239.0},
+                        "seg_leadings": {"0": 0.0, "1": 0.524},
+                    }),
+                },
+            ]
+        }
+        peta = {
+            "blocks": [
+                {"id": "p-017", "type": "paragraph", "page": 4, "column": 2, "x": 305.14, "y": 399.4, "height": 209.0},
+                {"id": "tbl-001", "type": "table", "page": 4, "column": 0, "span": "page", "x": 76.54, "y": 630.4, "height": 132.0},
+                {"id": "p-019", "type": "paragraph", "page": 5, "column": 1, "x": 76.54, "y": 366.4, "height": 77.4, "segment": 0},
+                {"id": "p-019", "type": "paragraph", "page": 5, "column": 2, "x": 305.14, "y": 204.4, "height": 239.0, "segment": 1},
+                {"id": "tbl-002", "type": "table", "page": 5, "column": 0, "span": "page", "x": 76.54, "y": 454.4, "height": 286.0},
+            ]
+        }
+        editor_blok._batasi_stretch_batas_halaman(dok, peta, "", {"p-017", "p-019"})
+        by_id = {b["id"]: b for b in dok["blocks"]}
+        self.assertAlmostEqual(by_id["p-017"]["style"]["leading"], 0.611, places=3)
+        self.assertEqual(by_id["p-019"]["style"]["seg_leadings"]["1"], 0.0)
+
+        # Top-padded continuation segment in peta (y=204.4, height=239.0) while seg_slot_hs['1']=220.0 must still clamp to 0.0
+        dok["blocks"][1]["style"]["seg_leadings"]["1"] = 0.524
+        dok["blocks"][1]["style"]["seg_slot_hs"]["1"] = 220.0
+        editor_blok._batasi_stretch_batas_halaman(dok, peta, "", {"p-019"})
+        self.assertEqual(dok["blocks"][1]["style"]["seg_leadings"]["1"], 0.0)
+
+    def test_baris_tunggal_skips_false_orphan_heading_above_frozen_paragraph(self):
+        try:
+            import pymupdf as fitz
+        except ImportError:
+            import fitz
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            # Case A: Heading (h-009) followed in SAME column (p4, col 2) by stretched #beku paragraph (#pm(26))
+            pdf_same = td_p / "same.pdf"
+            with fitz.open() as doc:
+                pg = doc.new_page(width=595.28, height=841.89)
+                pg.insert_text((305.135, 364.2), "Previous line.", fontname="tiro", fontsize=11)
+                pg.insert_text((305.135, 386.2), "Heading Line 1", fontname="tibo", fontsize=11)
+                pg.insert_text((305.135, 397.2), "Heading Line 2", fontname="tibo", fontsize=11)
+                pg.insert_text((305.135, 408.2), "Stretched line 1", fontname="tiro", fontsize=11)
+                pg.insert_text((305.135, 420.0), "Stretched line 2", fontname="tiro", fontsize=11)
+                doc.save(str(pdf_same))
+            teks_same = (
+                "#pm(24);Previous line.#pe(24)\n"
+                "== #pm(25);Heading Line 1 Heading Line 2#pe(25)\n"
+                "#beku(0pt, 0pt, slot-h: 209pt, freeze-leading: 0.611pt)[#pm(26);Stretched line 1 Stretched line 2#pe(26)]\n"
+            )
+            pos_same = {
+                "pm-24": [0, 1, 305.135, 355.4],
+                "pm-25": [0, 1, 305.135, 377.4],
+                "frag-akhir-25-0": [0, 1, 380.0, 397.2],
+                "pm-26": [0, 1, 305.135, 399.4],
+                "frag-akhir-26-0": [0, 1, 410.0, 620.0],
+            }
+            res_same = build.baris_tunggal(str(pdf_same), pos_same, teks_same)
+            self.assertEqual([t for t in res_same if t["jenis"] == "judul"], [], res_same)
+
+            # Case B: Genuine orphan heading at bottom of col 1, frozen paragraph starts in col 2
+            pdf_split = td_p / "split.pdf"
+            with fitz.open() as doc:
+                pg = doc.new_page(width=595.28, height=841.89)
+                pg.insert_text((76.535, 749.2), "Previous left line.", fontname="tiro", fontsize=11)
+                pg.insert_text((76.535, 760.2), "Orphan Heading", fontname="tibo", fontsize=11)
+                pg.insert_text((305.135, 111.2), "Stretched in col 2.", fontname="tiro", fontsize=11)
+                doc.save(str(pdf_split))
+            teks_split = (
+                "#pm(24);Previous left line.#pe(24)\n"
+                "== #pm(25);Orphan Heading#pe(25)\n"
+                "#beku(0pt, 0pt, slot-h: 44pt, freeze-leading: 0.5pt)[#pm(26);Stretched in col 2.#pe(26)]\n"
+            )
+            pos_split = {
+                "pm-24": [0, 1, 76.535, 740.4],
+                "pm-25": [0, 1, 76.535, 751.4],
+                "frag-akhir-25-0": [0, 1, 140.0, 760.2],
+                "pm-26": [0, 1, 305.135, 102.4],
+                "frag-akhir-26-0": [0, 1, 410.0, 146.4],
+            }
+            res_split = build.baris_tunggal(str(pdf_split), pos_split, teks_split)
+            judul_split = [t for t in res_split if t["jenis"] == "judul"]
+            self.assertEqual(len(judul_split), 1, res_split)
+            self.assertEqual(judul_split[0]["kol"], 0)
 
 
 if __name__ == "__main__":

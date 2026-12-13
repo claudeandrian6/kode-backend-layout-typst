@@ -1160,7 +1160,102 @@ function findBoxes(h, bid) {
     assert.strictEqual(wrapNoIndent.hidden, true, '#wrap-prop-no-indent must be hidden for reference');
   }
 
-  console.log('Freeze & Preview mode: 19 JavaScript regression scenarios passed');
+  // 20. Article 640 object-clearance guard (11pt above full-width table/figure) in Smart Stretch & aggressive vertical drag
+  {
+    const h = createHarness();
+    const S = loadSampleWorkspace(h);
+    h.ctx.applyWorkspaceState({
+      versi: 'v1',
+      halaman: 1,
+      halaman_awal: 553,
+      blocks: [
+        { id: 'p-017', jenis: 'paragraph', judul: 'P017', text: 'Nineteen lines ending 22pt above full-width Table 1.', style: { freeze_x: 0, freeze_y: 0 } },
+        { id: 'tbl-001', jenis: 'table', nomor: 2, judul: 'Table 1', text: 'Cap 1', style: { freeze_x: 0, freeze_y: 0, span: 'page' } }
+      ],
+      layout_map: {
+        halaman: 1,
+        halaman_awal: 553,
+        blocks: [
+          { id: 'p-017', type: 'paragraph', label: 'P017', page: 1, column: 2, span: 'column', x: 305.14, y: 399.4, width: 213.6, height: 209.0 },
+          { id: 'tbl-001', type: 'table', label: 'Table 1', nomor: 2, page: 1, column: 0, span: 'page', x: 76.54, y: 630.4, width: 442.2, height: 132.0 }
+        ]
+      }
+    }, false);
+    h.elementsById.get('btn-freeze-layout').dispatch('click');
+
+    // A) Drag p-017 +11pt (608.4 -> 619.4, preserving 11pt clearance above tbl-001 at 630.4) -> succeeds cleanly
+    findBox(h, 'p-017').dispatch('pointerdown', { clientX: 350, clientY: 500 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 500 });
+    findBox(h, 'p-017').dispatch('pointerdown', { clientX: 350, clientY: 500 });
+    h.windowMock.dispatch('pointermove', { clientX: 350, clientY: 511 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 511 });
+    assert.strictEqual(S.draft.edits['p-017']?.style?.leading, 0.611, 'p-017 +11pt stretch must succeed cleanly above 22pt gap');
+
+    // Reset and drag +33pt -> must clamp strictly at +11pt (0.611, bottom 619.4 = 11pt above tbl-001)
+    S.draft.edits = {};
+    h.ctx.rebuildAllOverlays();
+    findBox(h, 'p-017').dispatch('pointerdown', { clientX: 350, clientY: 500 });
+    h.windowMock.dispatch('pointermove', { clientX: 350, clientY: 533 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 533 });
+    assert.strictEqual(S.draft.edits['p-017']?.style?.leading, 0.611, 'p-017 +33pt drag must clamp at 11pt clearance (leading=0.611)');
+
+    // Subsequent +11pt downward drag from 619.4 must clamp to 0pt delta (with object-limit toast)
+    const nPrev = S.draft.edits['p-017'].style.leading;
+    h.ctx.rebuildAllOverlays();
+    findBox(h, 'p-017').dispatch('pointerdown', { clientX: 350, clientY: 500 });
+    h.windowMock.dispatch('pointermove', { clientX: 350, clientY: 511 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 511 });
+    assert.strictEqual(S.draft.edits['p-017']?.style?.leading, nPrev, 'Further downward drag at 619.4 must clamp at tbl-001 object boundary');
+    const lastToast1 = h.elementsById.get('toast-container')?.children.slice(-1)[0]?.textContent || '';
+    assert(lastToast1.includes('menyentuh objek di bawahnya'), `Expected object clamp toast, got: ${lastToast1}`);
+
+    // Dragging upward -11pt from 619.4 shrinks leading back to 0
+    findBox(h, 'p-017').dispatch('pointerdown', { clientX: 350, clientY: 500 });
+    h.windowMock.dispatch('pointermove', { clientX: 350, clientY: 489 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 489 });
+    assert.strictEqual(S.draft.edits['p-017']?.style?.leading, 0, 'Upward -11pt drag from object limit must restore leading=0');
+
+    // Aggressive straight-down drag (+100pt, dx=0) on p-017 must clamp freeze_y <= 11.0 (never past 619.4)
+    S.draft.edits = {};
+    h.ctx.rebuildAllOverlays();
+    findBox(h, 'p-017').dispatch('pointerdown', { clientX: 350, clientY: 500 });
+    h.windowMock.dispatch('pointermove', { clientX: 350, clientY: 600 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 600 });
+    assert(
+      (S.draft.edits['p-017']?.style?.freeze_y ?? 0) <= 11.01,
+      `Aggressive straight-down drag must clamp freeze_y <= 11.0 above tbl-001, got ${JSON.stringify(S.draft.edits['p-017'])}`
+    );
+
+    // B) p-019 flush 11pt above tbl-002 (204.4 + 239.0 = 443.4 vs tbl-002 y=454.4) -> downward drag produces 0 draft edits
+    S.draft.edits = {};
+    h.ctx.applyWorkspaceState({
+      versi: 'v1',
+      halaman: 1,
+      halaman_awal: 554,
+      blocks: [
+        { id: 'p-019', jenis: 'paragraph', judul: 'P019', text: 'Paragraph ending flush 11pt above Table 2.', style: { freeze_x: 0, freeze_y: 0 } },
+        { id: 'tbl-002', jenis: 'table', nomor: 3, judul: 'Table 2', text: 'Cap 2', style: { freeze_x: 0, freeze_y: 0, span: 'page' } }
+      ],
+      layout_map: {
+        halaman: 1,
+        halaman_awal: 554,
+        blocks: [
+          { id: 'p-019', type: 'paragraph', label: 'P019', page: 1, column: 2, span: 'column', x: 305.14, y: 204.4, width: 213.6, height: 239.0 },
+          { id: 'tbl-002', type: 'table', label: 'Table 2', nomor: 3, page: 1, column: 0, span: 'page', x: 76.54, y: 454.4, width: 442.2, height: 286.0 }
+        ]
+      }
+    }, false);
+    findBox(h, 'p-019').dispatch('pointerdown', { clientX: 350, clientY: 300 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 300 });
+    findBox(h, 'p-019').dispatch('pointerdown', { clientX: 350, clientY: 300 });
+    h.windowMock.dispatch('pointermove', { clientX: 350, clientY: 311 });
+    h.windowMock.dispatch('pointerup', { clientX: 350, clientY: 311 });
+    assert.strictEqual(S.draft.edits['p-019'], undefined, 'Flush p-019 above tbl-002 must block downward stretch');
+    const lastToast2 = h.elementsById.get('toast-container')?.children.slice(-1)[0]?.textContent || '';
+    assert(lastToast2.includes('menyentuh objek di bawahnya'), `Expected object clamp toast for p-019, got: ${lastToast2}`);
+  }
+
+  console.log('Freeze & Preview mode: 20 JavaScript regression scenarios passed');
 })().catch(err => {
   console.error(err);
   process.exit(1);
